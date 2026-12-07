@@ -1,88 +1,803 @@
+
 'use strict';
+
+// =====================================================
+// MQTT CONFIGURATION
+// =====================================================
+
 const $ = id => document.getElementById(id);
-const topic = 'incubator/sensor/state';
-const endpoint = `ws://${location.hostname}:9001/mqtt`;
-const fmt = new Intl.NumberFormat('id-ID', {minimumFractionDigits:1,maximumFractionDigits:1});
-const deg = v => `${fmt.format(v)} °C`;
-const valid = (v,min,max) => typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max;
-let client, connected = false, liveSession = false, data, last, busy = false;
-const status = (id, text, tone) => {
-  if ($(id).textContent !== text) $(id).textContent = text;
-  $(id).dataset.tone = tone;
-};
-const fresh = () => connected && liveSession && Date.now() - last <= 15000;
-const usable = () => fresh() && typeof data?.power === 'boolean';
+
+const INCUBATOR_ID = 'advan-penetas-01';
+
+const MQTT_WEB_ENDPOINT = 'wss://broker.emqx.io:8084/mqtt';
+
+const BASE_TOPIC = `incubator/${INCUBATOR_ID}`;
+
+const STATE_TOPIC = `${BASE_TOPIC}/sensor/state`;
+
+const CONTROL_TOPIC = `${BASE_TOPIC}/control`;
+
+const PWM_MIN = 130;
+const PWM_MAX = 1023;
+const MIN_EFFECTIVE_PWM = 130;
+
+
+// =====================================================
+// PWM HOLDING CALIBRATION
+// =====================================================
+
+const PWM_TEMPERATURE_MAP = [
+    [31.9, 130],
+    [34.1, 130],
+    [34.2, 135],
+    [34.4, 135],
+    [34.5, 150],
+    [35.5, 150],
+    [35.6, 146],
+    [35.7, 145],
+    [35.8, 155],
+    [35.9, 155],
+    [36.0, 155],
+    [36.2, 155],
+    [36.3, 160],
+    [36.5, 160],
+    [36.6, 165],
+    [36.7, 170],
+    [37.9, 170],
+    [38.0, 170],
+    [38.3, 170]
+];
+
+
+// =====================================================
+// FORMAT
+// =====================================================
+
+const fmt = new Intl.NumberFormat('id-ID', {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1
+});
+
+const deg = value => `${fmt.format(value)} °C`;
+
+const valid = (value, min, max) =>
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= min &&
+    value <= max;
+
+
+// =====================================================
+// GLOBAL STATE
+// =====================================================
+
+let client = null;
+
+let connected = false;
+let liveSession = false;
+
+let data = {};
+
+let last = null;
+
+let busy = false;
+
+let reconnectTimer = null;
+
+
+// =====================================================
+// PWM PREDICTION
+// =====================================================
+
+function recommendedPwm(temp) {
+
+    const table = PWM_TEMPERATURE_MAP;
+
+    if (!Number.isFinite(temp)) return null;
+
+    if (
+        temp < table[0][0] ||
+        temp > table[table.length - 1][0]
+    ) {
+        return null;
+    }
+
+    for (let i = 0; i < table.length - 1; i++) {
+
+        const [t1, p1] = table[i];
+
+        const [t2, p2] = table[i + 1];
+
+        if (temp >= t1 && temp <= t2) {
+
+            const ratio = (temp - t1) / (t2 - t1);
+
+            return Math.max(
+                PWM_MIN,
+                Math.min(
+                    PWM_MAX,
+                    Math.round(p1 + ratio * (p2 - p1))
+                )
+            );
+        }
+    }
+
+    return table[table.length - 1][1];
+}
+
+
+// =====================================================
+// HELPER
+// =====================================================
+
+function draftTemp() {
+
+    return $('slider')
+        ? Number($('slider').value)
+        : NaN;
+}
+
+
+function fresh() {
+
+    return (
+        connected &&
+        liveSession &&
+        last !== null &&
+        Date.now() - last <= 15000
+    );
+}
+
+
+function usable() {
+
+    return (
+        fresh() &&
+        typeof data.power === 'boolean'
+    );
+}
+
+
+function status(id, text, tone) {
+
+    const element = $(id);
+
+    if (!element) return;
+
+    element.textContent = text;
+
+    element.dataset.tone = tone;
+}
+
+
+function notice(text) {
+
+    const element = $('notice');
+
+    if (!element) return;
+
+    element.hidden = false;
+
+    element.textContent = text;
+}
+
+
+// =====================================================
+// RENDER PWM PREDICTION
+// =====================================================
+
+function renderPrediction() {
+
+    const temp = draftTemp();
+
+    const pwm = recommendedPwm(temp);
+
+    if ($('draft')) {
+
+        $('draft').textContent =
+            Number.isFinite(temp)
+                ? deg(temp)
+                : '--';
+    }
+
+    if ($('predictedPwm')) {
+
+        $('predictedPwm').textContent =
+            pwm === null
+                ? 'Di luar rentang data'
+                : `${pwm} / ${PWM_MAX}`;
+    }
+
+    if ($('pwmState')) {
+
+        $('pwmState').textContent =
+            pwm === null
+                ? 'Target di luar rentang kalibrasi'
+                : `Perkiraan holding: ${pwm}`;
+    }
+}
+
+
+// =====================================================
+// RENDER DASHBOARD
+// =====================================================
+
 function render() {
-  const live = fresh();
-  status('device', live ? 'Data masuk' : last != null ? 'Data terakhir kedaluwarsa' : 'Belum ada data', live ? 'ok' : 'wait');
-  $('temp').textContent = data ? fmt.format(data.temp) : '--';
-  $('humidity').textContent = data?.humidity == null ? '--' : `${fmt.format(data.humidity)} %`;
-  $('target').textContent = data?.target == null ? '--' : `${deg(data.target)}${live ? '' : ' (terakhir)'}`;
-  $('power').textContent = !live || data.power == null ? 'Tidak diketahui' : data.power ? 'ON' : 'OFF';
-  $('last').textContent = last == null ? 'Menunggu pembacaan pertama.' : `${live ? 'Diterima pukul' : 'Data terakhir, pukul'} ${new Date(last).toLocaleTimeString('id-ID')}`;
-  $('toggle').disabled = !usable() || busy;
-  $('toggle').textContent = !usable() ? 'ON/OFF' : data.power ? 'Matikan' : 'Nyalakan';
-  $('slider').disabled = !usable() || data.power || busy;
-  $('apply').disabled = $('slider').disabled;
-  $('controlHint').textContent = !usable() ? 'Menunggu pembacaan dan status ON/OFF dari alat.' : data.power ? 'Target manual tersedia saat alat OFF.' : 'Saat dinyalakan, target dikembalikan ke 37,5 °C.';
-  $('draft').textContent = deg(Number($('slider').value));
+
+    const live = fresh();
+
+    status(
+        'device',
+        live
+            ? 'Data masuk'
+            : last !== null
+                ? 'Data terakhir kedaluwarsa'
+                : 'Belum ada data',
+        live ? 'ok' : 'wait'
+    );
+
+    if ($('temp')) {
+
+        $('temp').textContent =
+            valid(data.temp, -40, 85)
+                ? fmt.format(data.temp)
+                : '--';
+    }
+
+    if ($('humidity')) {
+
+        $('humidity').textContent =
+            valid(data.humidity, 0, 100)
+                ? `${fmt.format(data.humidity)} %`
+                : '--';
+    }
+
+    if ($('target')) {
+
+        $('target').textContent =
+            valid(data.target, 0, 85)
+                ? `${deg(data.target)}${live ? '' : ' (terakhir)'}`
+                : '--';
+    }
+
+    if ($('actualPwm')) {
+
+        $('actualPwm').textContent =
+            Number.isInteger(data.pwm)
+                ? `${data.pwm} / ${PWM_MAX}`
+                : '--';
+    }
+
+    if ($('controlMode')) {
+
+        $('controlMode').textContent =
+            data.controlMode || '--';
+    }
+
+    if ($('power')) {
+
+        $('power').textContent =
+            !live || typeof data.power !== 'boolean'
+                ? 'Tidak diketahui'
+                : data.power
+                    ? 'ON'
+                    : 'OFF';
+    }
+
+    if (live && data.warning) {
+
+        notice(`ESP32: ${data.warning}`);
+    }
+
+    if ($('last')) {
+
+        $('last').textContent =
+            last === null
+                ? 'Menunggu pembacaan pertama.'
+                : `${live ? 'Diterima pukul' : 'Data terakhir, pukul'} ${
+                    new Date(last).toLocaleTimeString('id-ID')
+                }`;
+    }
+
+    if ($('toggle')) {
+
+        $('toggle').disabled =
+            !usable() || busy;
+
+        $('toggle').textContent =
+            !usable()
+                ? 'ON/OFF'
+                : data.power
+                    ? 'Matikan'
+                    : 'Nyalakan';
+    }
+
+    if ($('slider')) {
+
+        $('slider').disabled =
+            !usable() || data.power || busy;
+    }
+
+    if ($('apply')) {
+
+        $('apply').disabled =
+            !usable() || data.power || busy;
+    }
+
+    if ($('controlHint')) {
+
+        $('controlHint').textContent =
+            !usable()
+                ? 'Menunggu data sensor dan status ESP32.'
+                : data.power
+                    ? 'Matikan alat untuk mengubah target.'
+                    : 'Atur target kemudian terapkan. ESP32 mengatur PWM otomatis.';
+    }
+
+    renderPrediction();
 }
-function notice(text) { $('notice').hidden = false; $('notice').textContent = text; }
-function publish(c, sub, payload) {
-  return new Promise((resolve,reject) => {
-    if (client !== c || !c.connected || !usable()) return reject(new Error('Koneksi atau data tidak tersedia'));
-    const timer = setTimeout(()=>{
-      reject(new Error('Broker tidak merespons'));
-      if (client === c) c.end(true);
-    },5000);
-    c.publish(`incubator/control/${sub}`,String(payload),{qos:1,retain:false},err=>{
-      clearTimeout(timer);
-      if (err || client !== c) reject(err || new Error('Koneksi putus'));
-      else resolve();
+
+
+// =====================================================
+// MQTT PUBLISH
+// =====================================================
+
+function publish(c, subtopic, payload) {
+
+    return new Promise((resolve, reject) => {
+
+        if (
+            client !== c ||
+            !c ||
+            !c.connected ||
+            !usable()
+        ) {
+
+            reject(
+                new Error('Koneksi atau data perangkat belum tersedia.')
+            );
+
+            return;
+        }
+
+        let settled = false;
+
+        const done = error => {
+
+            if (settled) return;
+
+            settled = true;
+
+            clearTimeout(timer);
+
+            error
+                ? reject(error)
+                : resolve();
+        };
+
+        const timer = setTimeout(() => {
+
+            done(
+                new Error('Broker tidak merespons.')
+            );
+
+        }, 5000);
+
+        c.publish(
+            `${CONTROL_TOPIC}/${subtopic}`,
+            String(payload),
+            {
+                qos: 1,
+                retain: false
+            },
+            done
+        );
     });
-  });
 }
+
+
+// =====================================================
+// SEND SETPOINT
+// =====================================================
+
+async function sendSetpoint(c, temp) {
+
+    if (
+        !Number.isFinite(temp) ||
+        temp < 25 ||
+        temp > 45
+    ) {
+
+        throw new Error(
+            'Target suhu harus antara 25–45 °C.'
+        );
+    }
+
+    // Hanya mengirim setpoint.
+    // Jangan mengirim PWM karena ESP32 akan
+    // berpindah ke mode MANUAL jika menerima PWM.
+
+    await publish(
+        c,
+        'setpoint',
+        temp.toFixed(1)
+    );
+
+    return recommendedPwm(temp);
+}
+
+
+// =====================================================
+// COMMAND
+// =====================================================
+
 async function command(kind) {
-  if (!usable() || busy || (kind === 'manual' && data.power)) return;
-  const c = client;
-  busy = true; render(); notice('Mengirim perintah…');
-  try {
-    if (kind === 'manual') {
-      const v = Number($('slider').value);
-      if (!valid(v,30,42) || !Number.isInteger(v*2)) throw new Error('Target tidak valid');
-      await publish(c,'setpoint',v);
-    } else if (data.power) await publish(c,'power','off');
-    else { await publish(c,'setpoint',37.5); await publish(c,'power','on'); }
-    notice('Perintah diterima broker. Cek status dari alat untuk memastikan.');
-  } catch { notice('Pengiriman tidak terkonfirmasi. Periksa status alat sebelum mencoba lagi.'); }
-  finally { busy = false; render(); }
+
+    if (!usable() || busy) return;
+
+    if (kind === 'setpoint' && data.power) return;
+
+    const c = client;
+
+    busy = true;
+
+    render();
+
+    notice('Mengirim perintah...');
+
+    try {
+
+        if (kind === 'setpoint') {
+
+            const temp = draftTemp();
+
+            const pwm = await sendSetpoint(c, temp);
+
+            notice(
+                pwm === null
+                    ? `Target ${deg(temp)} dikirim.`
+                    : `Target ${deg(temp)} dikirim. Perkiraan holding ${pwm}/${PWM_MAX}.`
+            );
+
+        }
+
+        else if (data.power) {
+
+            await publish(
+                c,
+                'power',
+                'off'
+            );
+
+            notice(
+                'Perintah OFF dikirim ke ESP32.'
+            );
+
+        }
+
+        else {
+
+            const temp = draftTemp();
+
+            await sendSetpoint(c, temp);
+
+            await publish(
+                c,
+                'power',
+                'on'
+            );
+
+            notice(
+                `ESP32 menerima perintah ON dengan target ${deg(temp)}.`
+            );
+        }
+
+    } catch (error) {
+
+        notice(
+            `Pengiriman gagal: ${error.message}`
+        );
+
+    } finally {
+
+        busy = false;
+
+        render();
+    }
 }
+
+
+// =====================================================
+// RECEIVE ESP32 TELEMETRY
+// =====================================================
+
+function handleState(message) {
+
+    const temp = message?.temp_c;
+
+    const humidity = message?.humidity;
+
+    const target = message?.setpoint;
+
+    const pwm = message?.pwm;
+
+    const power = message?.power;
+
+    const temperature =
+        valid(temp, -40, 85)
+            ? temp
+            : null;
+
+    if (
+        temperature === null &&
+        typeof power !== 'boolean' &&
+        !message?.warning
+    ) {
+
+        return;
+    }
+
+    data = {
+
+        temp: temperature,
+
+        humidity:
+            valid(humidity, 0, 100)
+                ? humidity
+                : null,
+
+        target:
+            valid(target, 0, 85)
+                ? target
+                : null,
+
+        pwm:
+            valid(pwm, 0, PWM_MAX)
+                ? Math.round(pwm)
+                : null,
+
+        controlMode:
+            typeof message?.control_mode === 'string'
+                ? message.control_mode
+                : null,
+
+        power:
+            typeof power === 'boolean'
+                ? power
+                : null,
+
+        warning:
+            typeof message?.warning === 'string'
+                ? message.warning
+                : ''
+    };
+
+    last = Date.now();
+
+    liveSession = true;
+
+    render();
+
+    if (
+        data.pwm !== null &&
+        data.pwm > 0 &&
+        data.pwm < MIN_EFFECTIVE_PWM
+    ) {
+
+        notice(
+            `PERINGATAN: PWM ${data.pwm} di bawah batas efektif ${MIN_EFFECTIVE_PWM}.`
+        );
+    }
+}
+
+
+// =====================================================
+// MQTT RECONNECT
+// =====================================================
+
+function scheduleReconnect() {
+
+    if (reconnectTimer !== null) return;
+
+    reconnectTimer = setTimeout(() => {
+
+        reconnectTimer = null;
+
+        connect();
+
+    }, 3000);
+}
+
+
+// =====================================================
+// MQTT CONNECT
+// =====================================================
+
 function connect() {
-  if (!window.mqtt) {status('broker','Klien gagal dimuat','wait'); return;}
-  const c = client = window.mqtt.connect(endpoint,{reconnectPeriod:0,connectTimeout:5000,queueQoSZero:false});
-  c.on('connect',()=>{
-    connected = true; liveSession = false; status('broker','Terhubung','ok'); render();
-    c.subscribe(topic,{qos:0},(err,granted)=>{ if (client === c && (err || granted?.[0]?.qos === 128)) status('device','Gagal berlangganan','wait'); });
-  });
-  c.on('message',(channel,bytes,packet)=>{
-    if (client !== c || channel !== topic || packet.retain || !connected) return;
-    let d; try { d=JSON.parse(bytes.toString()); } catch { return; }
-    const temp=d?.temp_c ?? d?.temperature ?? d?.temp;
-    if (!valid(temp,-40,85)) return;
-    const h=d.humidity ?? d.humi ?? d.hum, t=d.setpoint ?? d.sp;
-    data={temp,humidity:valid(h,0,100)?h:null,target:valid(t,0,85)?t:null,power:typeof d.power==='boolean'?d.power:null};
-    last=Date.now(); liveSession=true; render();
-  });
-  c.on('error',()=>{});
-  c.once('close',()=>{
-    connected=false; liveSession=false; client=null;
-    c.end(true); status('broker','Terputus','wait'); render();
-    if (busy) {busy=false; notice('Koneksi terputus; hasil perintah belum diketahui.'); render();}
-    setTimeout(connect,3000);
-  });
+
+    if (!window.mqtt) {
+
+        status(
+            'broker',
+            'Library MQTT.js gagal dimuat',
+            'wait'
+        );
+
+        scheduleReconnect();
+
+        return;
+    }
+
+    if (client?.connected) return;
+
+    status(
+        'broker',
+        'Menghubungkan...',
+        'wait'
+    );
+
+    const c = window.mqtt.connect(
+        MQTT_WEB_ENDPOINT,
+        {
+            reconnectPeriod: 0,
+            connectTimeout: 10000,
+            clean: true,
+
+            clientId:
+                `dashboard-${INCUBATOR_ID}-${Math.random().toString(16).slice(2, 10)}`
+        }
+    );
+
+    client = c;
+
+    c.on('connect', () => {
+
+        if (client !== c) return;
+
+        connected = true;
+
+        liveSession = false;
+
+        status(
+            'broker',
+            'Terhubung',
+            'ok'
+        );
+
+        render();
+
+        c.subscribe(
+            STATE_TOPIC,
+            { qos: 0 },
+            error => {
+
+                if (client !== c) return;
+
+                if (error) {
+
+                    status(
+                        'device',
+                        'Gagal subscribe state',
+                        'wait'
+                    );
+                }
+            }
+        );
+    });
+
+
+    c.on('message', (channel, bytes, packet) => {
+
+        if (
+            client !== c ||
+            channel !== STATE_TOPIC ||
+            !connected ||
+            packet?.retain
+        ) {
+
+            return;
+        }
+
+        try {
+
+            const message = JSON.parse(
+                bytes.toString()
+            );
+
+            handleState(message);
+
+        } catch (error) {
+
+            console.error(
+                'Invalid MQTT payload:',
+                error
+            );
+        }
+    });
+
+
+    c.on('error', error => {
+
+        console.error(
+            'MQTT error:',
+            error
+        );
+    });
+
+
+    c.on('close', () => {
+
+        if (client !== c) return;
+
+        connected = false;
+
+        liveSession = false;
+
+        client = null;
+
+        status(
+            'broker',
+            'Terputus',
+            'wait'
+        );
+
+        if (busy) {
+
+            busy = false;
+
+            notice(
+                'Koneksi terputus. Periksa status ESP32.'
+            );
+        }
+
+        render();
+
+        scheduleReconnect();
+    });
 }
-$('endpoint').textContent=endpoint;
-$('slider').addEventListener('input',render);
-$('toggle').addEventListener('click',()=>command('toggle'));
-$('controls').addEventListener('submit',e=>{e.preventDefault(); command('manual');});
-render(); connect(); setInterval(render,1000);
+
+
+// =====================================================
+// INITIALIZATION
+// =====================================================
+
+if ($('endpoint')) {
+
+    $('endpoint').textContent =
+        MQTT_WEB_ENDPOINT;
+}
+
+if ($('slider')) {
+
+    $('slider').addEventListener(
+        'input',
+        render
+    );
+}
+
+if ($('toggle')) {
+
+    $('toggle').addEventListener(
+        'click',
+        () => command('toggle')
+    );
+}
+
+if ($('controls')) {
+
+    $('controls').addEventListener(
+        'submit',
+        event => {
+
+            event.preventDefault();
+
+            command('setpoint');
+        }
+    );
+}
+
+render();
+
+connect();
+
+setInterval(render, 1000);
