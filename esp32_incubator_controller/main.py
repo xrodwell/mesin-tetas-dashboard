@@ -1,373 +1,799 @@
-"""ESP32 Incubator Controller (MicroPython).
 
-Upload as main.py to the ESP32 with Thonny or mpremote.
-
-MQTT:
-- incubator/sensor/state       ESP32 -> dashboard (JSON)
-- incubator/control/power      dashboard -> ESP32: on/off
-- incubator/control/setpoint   dashboard -> ESP32: 31.9..38.3
-- incubator/control/pwm        dashboard -> ESP32: 130..255
-
-Safety: PWM 1..129 is refused. PWM 0 is only used when heater is off.
-"""
-import gc
-import json
-import time
-import ubinascii
-from machine import Pin, PWM, unique_id
-import dht
 import network
+import time
+import machine
+import dht
+import ujson
+import ubinascii
 from umqtt.simple import MQTTClient
 
-# ====== EDIT BEFORE UPLOAD ======
-WIFI_SSID = "miko"
+
+# =====================================================
+# 1. WIFI
+# =====================================================
+
+WIFI_SSID = "POCO M5"
 WIFI_PASSWORD = "miko1234"
-# Broker MQTT global EMQX (internet diperlukan pada ESP32).
+
+
+# =====================================================
+# 2. MQTT
+# =====================================================
+
 MQTT_HOST = "broker.emqx.io"
 MQTT_PORT = 1883
-INCUBATOR_ID = "advan-penetas-01"  # Harus sama dengan monitor.js dan dibuat unik.
 
-DHT_PIN = 4
-DHT_TYPE = "DHT22"  # Ganti menjadi "DHT11" jika sensor Anda DHT11
-HEATER_PWM_PIN = 18  # Output PWM kontrol berdasarkan suhu DHT.
-STATUS_LED_PIN = 2   # LED status Wi-Fi ESP32.
-# =================================
+INCUBATOR_ID = "advan-penetas-01"
 
 BASE_TOPIC = "incubator/" + INCUBATOR_ID
+
 TOPIC_STATE = (BASE_TOPIC + "/sensor/state").encode()
 TOPIC_POWER = (BASE_TOPIC + "/control/power").encode()
 TOPIC_SETPOINT = (BASE_TOPIC + "/control/setpoint").encode()
 TOPIC_PWM = (BASE_TOPIC + "/control/pwm").encode()
 
-MIN_EFFECTIVE_PWM = 130
-MAX_PWM = 255
-MIN_SETPOINT_C = 31.9
-MAX_SETPOINT_C = 38.3
-BOOST_OFFSET_C = 1.0
-# Saat suhu masih di bawah (target - 1°C), gunakan PWM untuk target + 1°C.
-# Booster dihentikan begitu suhu mencapai target - 1°C agar tidak memperbesar overshoot.
-PUBLISH_INTERVAL_MS = 2000
 
-# Median PWM hasil data uji untuk setiap 0,1°C dari 31,9 sampai 38,3.
-# Nilai <130 tetap ada sebagai catatan data, tetapi tidak pernah diterapkan.
-PWM_TABLE = (122, 130, 130, 130, 130, 130, 130, 130, 130, 130,
-             130, 130, 130, 130, 130, 130, 130, 130, 128, 128,
-             128, 130, 130, 135, 135, 135, 150, 150, 150, 150,
-             150, 150, 150, 150, 150, 150, 150, 146, 145, 155,
-             155, 155, 155, 155, 160, 160, 160, 165, 170, 170,
-             170, 170, 170, 170, 170, 170, 170, 170, 170, 170,
-             170, 170, 170, 170, 170)
-WIFI_TIMEOUT_MS = 20000
-MQTT_RETRY_MS = 3000
-DEBUG = True  # Print status to Thonny Shell / serial terminal at 115200 baud.
+# =====================================================
+# 3. HARDWARE
+# =====================================================
 
-heater_power = False
-requested_pwm = 170  # Nilai manual terakhir dari dashboard; fallback jika sensor gagal.
-active_pwm = 0
-control_mode = "off"
-setpoint_c = 37.5
-warning = ""
+DHT_PIN = 4
+HEATER_PWM_PIN = 18
+WIFI_LED_PIN = 2
 
-sensor = dht.DHT22(Pin(DHT_PIN)) if DHT_TYPE == "DHT22" else dht.DHT11(Pin(DHT_PIN))
-heater_pwm = PWM(Pin(HEATER_PWM_PIN), freq=5000, duty=0)
-status_led = Pin(STATUS_LED_PIN, Pin.OUT)
-status_led.value(1)  # Menyala terus selama ESP32 belum tersambung Wi-Fi.
-station = network.WLAN(network.STA_IF)
-client = None
-last_led_toggle_ms = time.ticks_ms()
-led_is_on = True
+sensor = dht.DHT22(machine.Pin(DHT_PIN))
+
+# LED status Wi-Fi
+wifi_led = machine.Pin(WIFI_LED_PIN, machine.Pin.OUT)
+wifi_led.value(0)
+
+# PWM heater 10-bit: 0 - 1023
+heater = machine.PWM(
+    machine.Pin(HEATER_PWM_PIN),
+    freq=1000
+)
+
+heater.duty(0)
 
 
-def debug(message):
-    """Status runtime visible in Thonny Shell or a serial terminal."""
-    if DEBUG:
-        print("[INCUBATOR]", message)
+# =====================================================
+# 4. PWM CONFIGURATION
+# =====================================================
 
+PWM_MIN = 130
+PWM_MAX = 1023
+
+PWM_TEMPERATURE_MAP = [
+    (31.9, 125),
+    (34.1, 125),
+    (34.2, 130),
+    (34.4, 130),
+    (34.5, 135),
+    (35.5, 135),
+    (35.6, 135),
+    (35.7, 135),
+    (35.8, 140),
+    (35.9, 150),
+    (36.0, 150),
+    (36.2, 155),
+    (36.3, 160),
+    (36.5, 160),
+    (36.6, 165),
+    (36.7, 170),
+    (37.9, 170),
+    (38.0, 170),
+    (38.3, 170)
+]
+
+
+# =====================================================
+# 5. SUHU CONFIGURATION
+# =====================================================
+
+DEFAULT_SETPOINT = 37.5
+
+HEATING_MARGIN = 0.5
+RESTART_MARGIN = 0.2
+EMERGENCY_MARGIN = 1.0
+
+SENSOR_INTERVAL = 2
+PUBLISH_INTERVAL = 5
+
+WIFI_TIMEOUT = 15000
+WIFI_RETRY_INTERVAL = 5000
+MQTT_RETRY_INTERVAL = 5000
+
+
+# =====================================================
+# 6. WIFI INTERFACE
+# =====================================================
+
+# Matikan AP ESP32 secara eksplisit.
+ap = network.WLAN(network.AP_IF)
+ap.active(False)
+
+# Hanya gunakan Station Mode.
+wlan = network.WLAN(network.STA_IF)
+wlan.active(True)
+
+
+# =====================================================
+# 7. GLOBAL VARIABLES
+# =====================================================
+
+temperature = None
+humidity = None
+
+setpoint = DEFAULT_SETPOINT
+
+system_enabled = False
+control_mode = "AUTO"
+
+manual_pwm = PWM_MIN
+
+current_pwm = 0
+heater_active = False
+
+emergency_locked = False
+
+warning = "Menunggu sensor"
+
+mqtt_client = None
+mqtt_connected = False
+
+wifi_connecting = False
+
+wifi_start_time = 0
+last_wifi_attempt = 0
+last_mqtt_attempt = 0
+
+last_sensor_time = 0
+last_publish_time = 0
+last_led_time = 0
+
+wifi_led_state = 0
+
+
+# =====================================================
+# 8. PWM FUNCTION
+# =====================================================
+
+def set_heater_pwm(value):
+    global current_pwm
+
+    value = int(value)
+
+    if value <= 0:
+        value = 0
+    else:
+        value = max(PWM_MIN, min(PWM_MAX, value))
+
+    heater.duty(value)
+
+    current_pwm = value
+
+
+def get_holding_pwm(target_temp):
+
+    table = PWM_TEMPERATURE_MAP
+
+    if target_temp <= table[0][0]:
+        return table[0][1]
+
+    if target_temp >= table[-1][0]:
+        return table[-1][1]
+
+    for i in range(len(table) - 1):
+
+        temp1, pwm1 = table[i]
+        temp2, pwm2 = table[i + 1]
+
+        if temp1 <= target_temp <= temp2:
+
+            ratio = (
+                (target_temp - temp1) /
+                (temp2 - temp1)
+            )
+
+            pwm = pwm1 + ratio * (pwm2 - pwm1)
+
+            return max(
+                PWM_MIN,
+                min(PWM_MAX, round(pwm))
+            )
+
+    return PWM_MIN
+
+
+# =====================================================
+# 9. WIFI LED INDICATOR
+# =====================================================
 
 def update_wifi_led():
-    """Wi-Fi belum terhubung: LED menyala terus. Terhubung: kedip tiap 3 detik."""
-    global last_led_toggle_ms, led_is_on
-    if not station.isconnected():
-        led_is_on = True
-        status_led.value(1)
-        return
-    now = time.ticks_ms()
-    if time.ticks_diff(now, last_led_toggle_ms) >= 3000:
-        led_is_on = not led_is_on
-        status_led.value(1 if led_is_on else 0)
-        last_led_toggle_ms = now
-        debug("Wi-Fi connected; LED GPIO 2 toggled to {}".format("ON" if led_is_on else "OFF"))
 
+    global wifi_led_state
+    global last_led_time
 
-def pwm_for_temperature(temperature_c):
-    """Return calibrated PWM for temperature, or None outside the test range."""
-    if temperature_c < MIN_SETPOINT_C or temperature_c > MAX_SETPOINT_C:
-        return None
-    index = int(round((temperature_c - MIN_SETPOINT_C) * 10))
-    return PWM_TABLE[index]
+    if wlan.isconnected():
 
+        # Wi-Fi terhubung = LED menyala terus.
+        wifi_led.value(1)
+        wifi_led_state = 1
 
-def update_control(temperature_c):
-    """Two-stage controller requested by the user.
-
-    1) If actual temperature is below target - 1°C, boost using PWM(target + 1°C).
-    2) Once actual temperature reaches target - 1°C, return to PWM(target).
-
-    PWM below 130 is never applied. Target+1 is clamped at 38.3°C because
-    there is no measured calibration data above that temperature.
-    """
-    global active_pwm, control_mode, warning
-    if not heater_power:
-        active_pwm = 0
-        control_mode = "off"
-        heater_pwm.duty(0)
-        debug("control=off pwm=0")
-        return
-
-    if temperature_c is None:
-        active_pwm = requested_pwm
-        control_mode = "fallback_sensor_error"
-        heater_pwm.duty(active_pwm)
-        debug("DHT read failed; fallback pwm={}".format(active_pwm))
-        return
-
-    normal_pwm = pwm_for_temperature(setpoint_c)
-    boost_target = min(setpoint_c + BOOST_OFFSET_C, MAX_SETPOINT_C)
-    boost_pwm = pwm_for_temperature(boost_target)
-    if normal_pwm is None or normal_pwm < MIN_EFFECTIVE_PWM:
-        active_pwm = 0
-        control_mode = "blocked_target_pwm"
-        warning = "target_pwm_below_minimum"
-        heater_pwm.duty(0)
-        return
-
-    if temperature_c < setpoint_c - BOOST_OFFSET_C:
-        if boost_pwm is None or boost_pwm < MIN_EFFECTIVE_PWM:
-            # For target 37.5°C, requested boost point 38.5°C is outside data.
-            # Use the highest measured safe point (38.3°C), never extrapolate.
-            boost_target = MAX_SETPOINT_C
-            boost_pwm = pwm_for_temperature(boost_target)
-        active_pwm = boost_pwm
-        control_mode = "boost_{:.1f}C".format(boost_target)
     else:
-        active_pwm = normal_pwm
-        control_mode = "hold_{:.1f}C".format(setpoint_c)
 
-    heater_pwm.duty(active_pwm)
-    debug("control={} temp={}C target={:.1f}C pwm={}".format(
-        control_mode,
-        "--" if temperature_c is None else "{:.1f}".format(temperature_c),
-        setpoint_c,
-        active_pwm,
-    ))
+        # Wi-Fi belum terhubung = LED berkedip.
+        now = time.ticks_ms()
 
+        if time.ticks_diff(now, last_led_time) >= 500:
 
-def apply_heater():
-    """Immediately force safe OFF after power/PWM command changes."""
-    if not heater_power:
-        update_control(None)
+            last_led_time = now
+
+            wifi_led_state = 1 - wifi_led_state
+
+            wifi_led.value(wifi_led_state)
 
 
-def text(payload):
-    return payload.decode().strip().lower()
+# =====================================================
+# 10. WIFI CONNECTION
+# =====================================================
 
+def start_wifi_connection():
 
-def set_warning(value):
-    global warning
-    warning = value
+    global wifi_connecting
+    global wifi_start_time
+    global last_wifi_attempt
 
+    now = time.ticks_ms()
 
-def mqtt_callback(topic, payload):
-    """Validate every dashboard command before it reaches the heater."""
-    global heater_power, requested_pwm, setpoint_c
-    raw = text(payload)
-    debug("MQTT command topic={} payload={}".format(topic.decode(), raw))
-
-    if topic == TOPIC_POWER:
-        if raw in ("on", "1", "true"):
-            if requested_pwm < MIN_EFFECTIVE_PWM:
-                heater_power = False
-                set_warning("pwm_below_minimum")
-            else:
-                heater_power = True
-                set_warning("")
-        elif raw in ("off", "0", "false"):
-            heater_power = False
-            set_warning("")
-        else:
-            set_warning("invalid_power_command")
-
-    elif topic == TOPIC_SETPOINT:
-        try:
-            value = float(raw)
-            if MIN_SETPOINT_C <= value <= MAX_SETPOINT_C:
-                setpoint_c = value
-                set_warning("")
-            else:
-                set_warning("setpoint_out_of_calibration_range")
-        except ValueError:
-            set_warning("invalid_setpoint")
-
-    elif topic == TOPIC_PWM:
-        try:
-            value = int(raw)
-            if str(value) != raw or value < 0 or value > MAX_PWM:
-                raise ValueError
-            if value == 0:
-                requested_pwm = 0
-                heater_power = False
-                set_warning("")
-            elif value < MIN_EFFECTIVE_PWM:
-                # Critical physical-limit guard: do not energise at PWM 1..129.
-                requested_pwm = 0
-                heater_power = False
-                set_warning("pwm_below_minimum")
-            else:
-                requested_pwm = value
-                set_warning("")
-        except ValueError:
-            set_warning("invalid_pwm_command")
-
-    apply_heater()
-    publish_state()
-
-
-def reset_wifi_radio():
-    """Reset STA interface before reconnecting; fixes ESP32 WiFi internal-state errors."""
-    debug("Wi-Fi radio reset")
-    try:
-        station.disconnect()
-    except OSError:
-        pass
-    station.active(False)
-    time.sleep_ms(500)
-    station.active(True)
-    time.sleep_ms(500)
-
-
-def connect_wifi():
-    # A soft reboot or interrupted previous connection can leave the ESP32
-    # station in an internal error state. Reset it before every new attempt.
-    if station.isconnected():
-        update_wifi_led()
+    if wlan.isconnected():
+        wifi_connecting = False
         return
-    reset_wifi_radio()
-    # Saat scanning/mencoba Wi-Fi, LED GPIO 2 menyala terus.
-    status_led.value(1)
-    debug("Wi-Fi connecting to SSID={!r}".format(WIFI_SSID))
+
+    if wifi_connecting:
+        return
+
+    if time.ticks_diff(now, last_wifi_attempt) < WIFI_RETRY_INTERVAL:
+        return
+
+    last_wifi_attempt = now
+
     try:
-        station.connect(WIFI_SSID, WIFI_PASSWORD)
-    except OSError as error:
-        debug("Wi-Fi connect call failed: {}".format(error))
-        raise
 
-    started = time.ticks_ms()
-    while not station.isconnected():
-        update_wifi_led()
-        if time.ticks_diff(time.ticks_ms(), started) >= WIFI_TIMEOUT_MS:
+        if not wlan.active():
+            wlan.active(True)
+
+        # Pastikan interface AP tetap mati.
+        ap.active(False)
+
+        print("Scanning / connecting Wi-Fi...")
+
+        wlan.connect(
+            WIFI_SSID,
+            WIFI_PASSWORD
+        )
+
+        wifi_connecting = True
+        wifi_start_time = now
+
+    except Exception as e:
+
+        print("Wi-Fi start error:", e)
+
+        wifi_connecting = False
+
+
+def check_wifi_connection():
+
+    global wifi_connecting
+
+    if wlan.isconnected():
+
+        if wifi_connecting:
+            print("Wi-Fi connected!")
+            print("IP:", wlan.ifconfig()[0])
+
+        wifi_connecting = False
+
+        return True
+
+    if wifi_connecting:
+
+        elapsed = time.ticks_diff(
+            time.ticks_ms(),
+            wifi_start_time
+        )
+
+        if elapsed >= WIFI_TIMEOUT:
+
+            print("Wi-Fi timeout. Retrying...")
+
             try:
-                station.disconnect()
-            except OSError:
+                wlan.disconnect()
+            except:
                 pass
-            debug("Wi-Fi failed: timeout after {} ms; status={}".format(
-                WIFI_TIMEOUT_MS, station.status()
-            ))
-            raise OSError("wifi_timeout")
-        time.sleep_ms(250)
 
-    # Wi-Fi baru tersambung: mulai fase kedip, dengan jeda 3 detik.
-    global last_led_toggle_ms, led_is_on
-    led_is_on = True
-    status_led.value(1)
-    last_led_toggle_ms = time.ticks_ms()
-    debug("Wi-Fi connected: ifconfig={}".format(station.ifconfig()))
+            wifi_connecting = False
+
+    return False
 
 
-def mqtt_client_id():
-    return b"incubator-" + ubinascii.hexlify(unique_id())
+# =====================================================
+# 11. MQTT CALLBACK
+# =====================================================
 
+def mqtt_callback(topic, msg):
+
+    global system_enabled
+    global setpoint
+    global manual_pwm
+    global control_mode
+    global emergency_locked
+
+    try:
+
+        command = msg.decode().strip()
+
+        print(
+            "MQTT:",
+            topic.decode(),
+            command
+        )
+
+        # POWER
+        if topic == TOPIC_POWER:
+
+            if command.lower() == "on":
+
+                system_enabled = True
+                control_mode = "AUTO"
+
+                print("System ON - AUTO")
+
+            elif command.lower() == "off":
+
+                system_enabled = False
+
+                set_heater_pwm(0)
+
+                print("System OFF")
+
+        # SETPOINT
+        elif topic == TOPIC_SETPOINT:
+
+            new_target = float(command)
+
+            if 25.0 <= new_target <= 45.0:
+
+                setpoint = new_target
+
+                # Setpoint dari dashboard selalu
+                # mengembalikan kontrol ke AUTO.
+                control_mode = "AUTO"
+
+                emergency_locked = False
+
+                print("New target:", setpoint)
+
+        # OPTIONAL MANUAL PWM
+        elif topic == TOPIC_PWM:
+
+            new_pwm = int(float(command))
+
+            if 0 <= new_pwm <= PWM_MAX:
+
+                manual_pwm = (
+                    0 if new_pwm == 0
+                    else max(PWM_MIN, new_pwm)
+                )
+
+                control_mode = "MANUAL"
+
+                print("Manual PWM:", manual_pwm)
+
+    except Exception as e:
+
+        print("MQTT callback error:", e)
+
+
+# =====================================================
+# 12. MQTT CONNECTION
+# =====================================================
 
 def connect_mqtt():
-    global client
-    if client is not None:
-        try:
-            client.disconnect()
-        except OSError:
-            pass
-    debug("MQTT connecting to {}:{}".format(MQTT_HOST, MQTT_PORT))
-    client = MQTTClient(mqtt_client_id(), MQTT_HOST, port=MQTT_PORT, keepalive=30)
-    client.set_callback(mqtt_callback)
-    client.connect()
-    client.subscribe(TOPIC_POWER, qos=1)
-    client.subscribe(TOPIC_SETPOINT, qos=1)
-    client.subscribe(TOPIC_PWM, qos=1)
-    debug("MQTT connected; subscribed to {}".format(BASE_TOPIC))
-    publish_state()
 
+    global mqtt_client
+    global mqtt_connected
+    global last_mqtt_attempt
 
-def sensor_values():
+    if mqtt_connected:
+        return True
+
+    if not wlan.isconnected():
+        return False
+
+    now = time.ticks_ms()
+
+    if time.ticks_diff(now, last_mqtt_attempt) < MQTT_RETRY_INTERVAL:
+        return False
+
+    last_mqtt_attempt = now
+
     try:
-        sensor.measure()
-        return sensor.temperature(), sensor.humidity(), ""
-    except OSError:
-        return None, None, "sensor_read_failed"
 
+        client_id = (
+            INCUBATOR_ID + "-" +
+            ubinascii.hexlify(
+                machine.unique_id()
+            ).decode()
+        )
+
+        client = MQTTClient(
+            client_id,
+            MQTT_HOST,
+            port=MQTT_PORT,
+            keepalive=60
+        )
+
+        client.set_callback(mqtt_callback)
+
+        client.connect()
+
+        client.subscribe(TOPIC_POWER)
+        client.subscribe(TOPIC_SETPOINT)
+        client.subscribe(TOPIC_PWM)
+
+        mqtt_client = client
+        mqtt_connected = True
+
+        print("MQTT connected!")
+
+        return True
+
+    except Exception as e:
+
+        print("MQTT connection error:", e)
+
+        mqtt_client = None
+        mqtt_connected = False
+
+        return False
+
+
+def disconnect_mqtt():
+
+    global mqtt_client
+    global mqtt_connected
+
+    mqtt_connected = False
+
+    if mqtt_client is not None:
+
+        try:
+            mqtt_client.disconnect()
+        except:
+            pass
+
+    mqtt_client = None
+
+
+def check_mqtt():
+
+    if not wlan.isconnected():
+
+        disconnect_mqtt()
+
+        return
+
+    if not mqtt_connected:
+
+        connect_mqtt()
+
+        return
+
+    try:
+
+        mqtt_client.check_msg()
+
+    except Exception as e:
+
+        print("MQTT lost:", e)
+
+        disconnect_mqtt()
+
+
+# =====================================================
+# 13. SENSOR READING
+# =====================================================
+
+def read_sensor():
+
+    global temperature
+    global humidity
+
+    try:
+
+        sensor.measure()
+
+        temp = sensor.temperature()
+        hum = sensor.humidity()
+
+        if not (-10 <= temp <= 80):
+            raise ValueError("Invalid temperature")
+
+        if not (0 <= hum <= 100):
+            raise ValueError("Invalid humidity")
+
+        temperature = temp
+        humidity = hum
+
+        return True
+
+    except Exception as e:
+
+        print("DHT22 error:", e)
+
+        temperature = None
+        humidity = None
+
+        set_heater_pwm(0)
+
+        return False
+
+
+# =====================================================
+# 14. AUTOMATIC HEATER CONTROL
+# =====================================================
+
+def control_heater():
+
+    global heater_active
+    global emergency_locked
+    global warning
+
+    # System OFF
+    if not system_enabled:
+
+        set_heater_pwm(0)
+
+        heater_active = False
+
+        warning = "Sistem OFF"
+
+        return
+
+    # Sensor error
+    if temperature is None:
+
+        set_heater_pwm(0)
+
+        heater_active = False
+
+        warning = "Sensor error - heater OFF"
+
+        return
+
+    # Emergency temperature
+    if temperature >= setpoint + EMERGENCY_MARGIN:
+
+        emergency_locked = True
+
+        heater_active = False
+
+        set_heater_pwm(0)
+
+        warning = "BAHAYA: Suhu terlalu tinggi"
+
+        return
+
+    # Emergency lock
+    if emergency_locked:
+
+        if temperature <= setpoint - RESTART_MARGIN:
+
+            emergency_locked = False
+
+        else:
+
+            set_heater_pwm(0)
+
+            heater_active = False
+
+            warning = "Emergency lock aktif"
+
+            return
+
+    # MANUAL MODE
+    if control_mode == "MANUAL":
+
+        if temperature >= setpoint:
+
+            set_heater_pwm(0)
+
+            heater_active = False
+
+            warning = "Suhu mencapai target"
+
+            return
+
+        if manual_pwm == 0:
+
+            set_heater_pwm(0)
+
+            heater_active = False
+
+        else:
+
+            set_heater_pwm(manual_pwm)
+
+            heater_active = True
+
+        warning = "Mode MANUAL"
+
+        return
+
+    # AUTO MODE
+
+    # Matikan pemanas ketika suhu mencapai target.
+    if temperature >= setpoint:
+
+        heater_active = False
+
+        set_heater_pwm(0)
+
+        warning = "Target tercapai"
+
+        return
+
+    # Hysteresis untuk mencegah ON/OFF terlalu cepat.
+    if not heater_active:
+
+        if temperature >= setpoint - RESTART_MARGIN:
+
+            set_heater_pwm(0)
+
+            warning = "Menunggu penurunan suhu"
+
+            return
+
+        heater_active = True
+
+    # Pemanasan maksimum ketika masih jauh dari target.
+    if temperature <= setpoint - HEATING_MARGIN:
+
+        set_heater_pwm(PWM_MAX)
+
+        warning = "Pemanasan maksimum"
+
+        return
+
+    # Mode holding ketika mendekati target.
+    holding_pwm = get_holding_pwm(setpoint)
+
+    set_heater_pwm(holding_pwm)
+
+    warning = "Mode HOLDING"
+
+
+# =====================================================
+# 15. MQTT TELEMETRY
+# =====================================================
 
 def publish_state():
-    if client is None:
+
+    if not mqtt_connected:
         return
-    temperature, humidity, sensor_warning = sensor_values()
-    # Re-evaluate heater output each sensor cycle using the actual temperature.
-    update_control(temperature)
-    state_warning = sensor_warning or warning
-    payload = {
-        "temp_c": temperature,
-        "humidity": humidity,
-        "power": heater_power,
-        "setpoint": round(setpoint_c, 1),
-        "pwm": active_pwm,
-        "control_mode": control_mode,
-        "warning": state_warning,
-    }
-    client.publish(TOPIC_STATE, json.dumps(payload), retain=False, qos=0)
-    debug("telemetry temp={}C hum={}% pwm={} mode={} warning={}".format(
-        "--" if temperature is None else "{:.1f}".format(temperature),
-        "--" if humidity is None else "{:.1f}".format(humidity),
-        active_pwm,
-        control_mode,
-        state_warning or "none",
-    ))
+
+    try:
+
+        payload = {
+            "temp_c": temperature,
+            "humidity": humidity,
+            "power": system_enabled,
+            "setpoint": setpoint,
+            "pwm": current_pwm,
+            "control_mode": control_mode,
+            "warning": warning
+        }
+
+        mqtt_client.publish(
+            TOPIC_STATE,
+            ujson.dumps(payload)
+        )
+
+    except Exception as e:
+
+        print("MQTT publish error:", e)
+
+        disconnect_mqtt()
 
 
-def run():
-    global client
-    debug("boot: DHT GPIO {}, PWM GPIO {}, status LED GPIO {}".format(
-        DHT_PIN, HEATER_PWM_PIN, STATUS_LED_PIN
-    ))
-    apply_heater()  # Start safely OFF.
-    last_publish = time.ticks_ms()
-    while True:
-        try:
-            if not station.isconnected():
-                connect_wifi()
-            update_wifi_led()
-            if client is None:
-                connect_mqtt()
-            client.check_msg()  # Non-blocking: receives dashboard commands.
-            if time.ticks_diff(time.ticks_ms(), last_publish) >= PUBLISH_INTERVAL_MS:
-                last_publish = time.ticks_ms()
-                publish_state()
-                gc.collect()
-            time.sleep_ms(50)
-        except OSError as error:
-            # Keep heater state; retry Wi-Fi/MQTT and show exact failure in serial output.
-            debug("connection error: {}. Retrying in {} ms".format(error, MQTT_RETRY_MS))
-            client = None
-            try:
-                station.disconnect()
-            except OSError:
-                pass
-            time.sleep_ms(MQTT_RETRY_MS)
+# =====================================================
+# 16. MAIN PROGRAM
+# =====================================================
+
+print("--------------------------------")
+print("ESP32 INCUBATOR CONTROLLER")
+print("PWM: 0 - 1023")
+print("Wi-Fi AP: DISABLED")
+print("Wi-Fi LED: GPIO 2")
+print("--------------------------------")
+
+# Pastikan heater mati ketika boot.
+set_heater_pwm(0)
+
+# Pastikan AP tetap mati.
+ap.active(False)
+
+# Mulai koneksi Wi-Fi.
+start_wifi_connection()
 
 
-run()
+while True:
+
+    now = time.ticks_ms()
+
+    # ---------------------------------------------
+    # WIFI
+    # ---------------------------------------------
+
+    check_wifi_connection()
+
+    if not wlan.isconnected():
+
+        start_wifi_connection()
+
+        disconnect_mqtt()
+
+    # ---------------------------------------------
+    # WIFI LED
+    # ---------------------------------------------
+
+    update_wifi_led()
+
+    # ---------------------------------------------
+    # MQTT
+    # ---------------------------------------------
+
+    if wlan.isconnected():
+
+        check_mqtt()
+
+    # ---------------------------------------------
+    # SENSOR
+    # ---------------------------------------------
+
+    if time.ticks_diff(now, last_sensor_time) >= SENSOR_INTERVAL * 1000:
+
+        last_sensor_time = now
+
+        if read_sensor():
+
+            control_heater()
+
+        else:
+
+            heater_active = False
+
+            warning = "Sensor error - heater OFF"
+
+    # ---------------------------------------------
+    # MQTT TELEMETRY
+    # ---------------------------------------------
+
+    if time.ticks_diff(now, last_publish_time) >= PUBLISH_INTERVAL * 1000:
+
+        last_publish_time = now
+
+        publish_state()
+
+        print(
+            "Temp:", temperature,
+            "| Target:", setpoint,
+            "| PWM:", current_pwm,
+            "| Mode:", control_mode,
+            "| Warning:", warning
+        )
+
+    time.sleep_ms(100)
+
