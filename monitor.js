@@ -1,4 +1,4 @@
-
+(() => {
 'use strict';
 
 // =====================================================
@@ -9,11 +9,14 @@ const $ = id => document.getElementById(id);
 
 const INCUBATOR_ID = 'advan-penetas-01';
 
+// Broker utama: EMQX (wss://broker.emqx.io:8084/mqtt)
+// Broker cadangan: HiveMQ (wss://broker.hivemq.com:8884/mqtt)
 const MQTT_WEB_ENDPOINT = 'wss://broker.emqx.io:8084/mqtt';
 
 const BASE_TOPIC = `incubator/${INCUBATOR_ID}`;
 
 const STATE_TOPIC = `${BASE_TOPIC}/sensor/state`;
+const AVAILABILITY_TOPIC = `${BASE_TOPIC}/sensor/availability`;
 
 const CONTROL_TOPIC = `${BASE_TOPIC}/control`;
 
@@ -75,6 +78,7 @@ let client = null;
 
 let connected = false;
 let liveSession = false;
+let deviceAvailability = null;
 
 let data = {};
 
@@ -225,14 +229,21 @@ function renderPrediction() {
 function render() {
 
     const live = fresh();
+    const canEmergencyOff = connected && Boolean(client?.connected);
+
+    const deviceText = live
+        ? 'Data masuk'
+        : deviceAvailability === 'offline'
+            ? 'ESP32 offline'
+            : deviceAvailability === 'online'
+                ? 'ESP32 online, menunggu data'
+                : last !== null
+                    ? 'Data terakhir kedaluwarsa'
+                    : 'Belum ada data';
 
     status(
         'device',
-        live
-            ? 'Data masuk'
-            : last !== null
-                ? 'Data terakhir kedaluwarsa'
-                : 'Belum ada data',
+        deviceText,
         live ? 'ok' : 'wait'
     );
 
@@ -284,7 +295,7 @@ function render() {
                     : 'OFF';
     }
 
-    if (live && data.warning) {
+    if (!busy && live && data.warning) {
 
         notice(`ESP32: ${data.warning}`);
     }
@@ -302,14 +313,12 @@ function render() {
     if ($('toggle')) {
 
         $('toggle').disabled =
-            !usable() || busy;
+            (!usable() && !canEmergencyOff) || busy;
 
         $('toggle').textContent =
-            !usable()
-                ? 'ON/OFF'
-                : data.power
-                    ? 'Matikan'
-                    : 'Nyalakan';
+            usable()
+                ? (data.power ? 'Matikan' : 'Nyalakan')
+                : (canEmergencyOff ? 'Matikan' : 'ON/OFF');
     }
 
     if ($('slider')) {
@@ -328,7 +337,9 @@ function render() {
 
         $('controlHint').textContent =
             !usable()
-                ? 'Menunggu data sensor dan status ESP32.'
+                ? (canEmergencyOff
+                    ? 'Menunggu data ESP32. Tombol Matikan tetap aktif selama broker terhubung.'
+                    : 'Menunggu data sensor dan status ESP32.')
                 : data.power
                     ? 'Matikan alat untuk mengubah target.'
                     : 'Atur target kemudian terapkan. ESP32 mengatur PWM otomatis.';
@@ -346,11 +357,15 @@ function publish(c, subtopic, payload) {
 
     return new Promise((resolve, reject) => {
 
+        const isEmergencyOff =
+            subtopic === 'power' &&
+            String(payload) === 'off';
+
         if (
             client !== c ||
             !c ||
             !c.connected ||
-            !usable()
+            (!usable() && !isEmergencyOff)
         ) {
 
             reject(
@@ -387,7 +402,7 @@ function publish(c, subtopic, payload) {
             `${CONTROL_TOPIC}/${subtopic}`,
             String(payload),
             {
-                qos: 1,
+                qos: 0,
                 retain: false
             },
             done
@@ -433,9 +448,13 @@ async function sendSetpoint(c, temp) {
 
 async function command(kind) {
 
-    if (!usable() || busy) return;
+    if (busy) return;
 
-    if (kind === 'setpoint' && data.power) return;
+    const canEmergencyOff = connected && Boolean(client?.connected);
+
+    if (kind === 'setpoint' && (!usable() || data.power)) return;
+
+    if (kind === 'toggle' && !usable() && !canEmergencyOff) return;
 
     const c = client;
 
@@ -461,7 +480,7 @@ async function command(kind) {
 
         }
 
-        else if (data.power) {
+        else if (!usable() || data.power) {
 
             await publish(
                 c,
@@ -470,7 +489,9 @@ async function command(kind) {
             );
 
             notice(
-                'Perintah OFF dikirim ke ESP32.'
+                usable()
+                    ? 'Perintah OFF dikirim ke ESP32.'
+                    : 'Perintah darurat OFF dikirim ke ESP32.'
             );
 
         }
@@ -667,7 +688,7 @@ function connect() {
         render();
 
         c.subscribe(
-            STATE_TOPIC,
+            [STATE_TOPIC, AVAILABILITY_TOPIC],
             { qos: 0 },
             error => {
 
@@ -688,10 +709,24 @@ function connect() {
 
     c.on('message', (channel, bytes, packet) => {
 
+        if (client !== c || !connected) {
+            return;
+        }
+
+        if (channel === AVAILABILITY_TOPIC) {
+
+            const statusText = bytes.toString().trim().toLowerCase();
+
+            if (statusText === 'online' || statusText === 'offline') {
+                deviceAvailability = statusText;
+                render();
+            }
+
+            return;
+        }
+
         if (
-            client !== c ||
             channel !== STATE_TOPIC ||
-            !connected ||
             packet?.retain
         ) {
 
@@ -722,6 +757,18 @@ function connect() {
             'MQTT error:',
             error
         );
+
+        const message = error?.message || 'Koneksi MQTT bermasalah.';
+
+        status(
+            'broker',
+            `Error: ${message}`,
+            'wait'
+        );
+
+        notice(
+            `Error MQTT: ${message}`
+        );
     });
 
 
@@ -732,6 +779,8 @@ function connect() {
         connected = false;
 
         liveSession = false;
+
+        deviceAvailability = null;
 
         client = null;
 
@@ -801,3 +850,4 @@ render();
 connect();
 
 setInterval(render, 1000);
+})();

@@ -5,7 +5,17 @@ import machine
 import dht
 import ujson
 import ubinascii
-from umqtt.simple import MQTTClient
+try:
+    import usocket as socket
+except ImportError:
+    import socket
+
+try:
+    from umqtt.simple2 import MQTTClient
+    HAS_UMQTT_SIMPLE2 = True
+except ImportError:
+    from umqtt.simple import MQTTClient
+    HAS_UMQTT_SIMPLE2 = False
 
 
 # =====================================================
@@ -20,17 +30,25 @@ WIFI_PASSWORD = "miko1234"
 # 2. MQTT
 # =====================================================
 
+# Broker utama: broker.emqx.io:1883
+# Broker cadangan: broker.hivemq.com:1883 (samakan dengan dashboard)
 MQTT_HOST = "broker.emqx.io"
 MQTT_PORT = 1883
+MQTT_SOCKET_TIMEOUT = 5
+MQTT_KEEPALIVE = 60
+MQTT_PING_INTERVAL = 30
 
 INCUBATOR_ID = "advan-penetas-01"
 
 BASE_TOPIC = "incubator/" + INCUBATOR_ID
 
 TOPIC_STATE = (BASE_TOPIC + "/sensor/state").encode()
+TOPIC_AVAILABILITY = (BASE_TOPIC + "/sensor/availability").encode()
 TOPIC_POWER = (BASE_TOPIC + "/control/power").encode()
 TOPIC_SETPOINT = (BASE_TOPIC + "/control/setpoint").encode()
 TOPIC_PWM = (BASE_TOPIC + "/control/pwm").encode()
+
+STATE_FILE = "incubator_state.json"
 
 
 # =====================================================
@@ -64,17 +82,17 @@ PWM_MIN = 130
 PWM_MAX = 1023
 
 PWM_TEMPERATURE_MAP = [
-    (31.9, 125),
-    (34.1, 125),
-    (34.2, 130),
-    (34.4, 130),
-    (34.5, 135),
-    (35.5, 135),
-    (35.6, 135),
-    (35.7, 135),
-    (35.8, 140),
-    (35.9, 150),
-    (36.0, 150),
+    (31.9, 130),
+    (34.1, 130),
+    (34.2, 135),
+    (34.4, 135),
+    (34.5, 150),
+    (35.5, 150),
+    (35.6, 146),
+    (35.7, 145),
+    (35.8, 155),
+    (35.9, 155),
+    (36.0, 155),
     (36.2, 155),
     (36.3, 160),
     (36.5, 160),
@@ -140,6 +158,7 @@ warning = "Menunggu sensor"
 
 mqtt_client = None
 mqtt_connected = False
+state_dirty = False
 
 wifi_connecting = False
 
@@ -149,9 +168,60 @@ last_mqtt_attempt = 0
 
 last_sensor_time = 0
 last_publish_time = 0
+last_mqtt_ping = 0
 last_led_time = 0
 
 wifi_led_state = 0
+
+
+# =====================================================
+# 7b. STATE PERSISTENCE
+# =====================================================
+
+def load_state():
+
+    global system_enabled
+    global setpoint
+
+    try:
+
+        with open(STATE_FILE, "r") as f:
+            saved = ujson.load(f)
+
+        if isinstance(saved, dict):
+
+            saved_power = saved.get("system_enabled")
+            if isinstance(saved_power, bool):
+                system_enabled = saved_power
+
+            saved_sp = saved.get("setpoint")
+            if isinstance(saved_sp, (int, float)) and 25.0 <= saved_sp <= 45.0:
+                setpoint = float(saved_sp)
+
+        print("Loaded state: power=", system_enabled, "setpoint=", setpoint)
+
+    except Exception as e:
+
+        print("No saved state (using defaults):", type(e), e)
+        system_enabled = False
+        setpoint = DEFAULT_SETPOINT
+
+
+def save_state():
+
+    try:
+
+        data = {
+            "system_enabled": system_enabled,
+            "setpoint": setpoint
+        }
+
+        with open(STATE_FILE, "w") as f:
+            ujson.dump(data, f)
+
+    except Exception as e:
+
+        print("Save state error:", type(e), e)
 
 
 # =====================================================
@@ -306,7 +376,7 @@ def check_wifi_connection():
 
         if elapsed >= WIFI_TIMEOUT:
 
-            print("Wi-Fi timeout. Retrying...")
+            print("Wi-Fi timeout. status:", wlan.status(), "Retrying...")
 
             try:
                 wlan.disconnect()
@@ -322,13 +392,16 @@ def check_wifi_connection():
 # 11. MQTT CALLBACK
 # =====================================================
 
-def mqtt_callback(topic, msg):
+def mqtt_callback(topic, msg, *args):
 
     global system_enabled
     global setpoint
     global manual_pwm
     global control_mode
     global emergency_locked
+    global heater_active
+    global warning
+    global state_dirty
 
     try:
 
@@ -343,18 +416,31 @@ def mqtt_callback(topic, msg):
         # POWER
         if topic == TOPIC_POWER:
 
-            if command.lower() == "on":
+            cmd_lower = command.lower()
 
+            if cmd_lower in ("on", "1", "true"):
+
+                changed = not system_enabled
                 system_enabled = True
                 control_mode = "AUTO"
+                state_dirty = True
+
+                if changed:
+                    save_state()
 
                 print("System ON - AUTO")
 
-            elif command.lower() == "off":
+            elif cmd_lower in ("off", "0", "false"):
 
+                changed = system_enabled
                 system_enabled = False
-
+                heater_active = False
                 set_heater_pwm(0)
+                warning = "Sistem OFF"
+                state_dirty = True
+
+                if changed:
+                    save_state()
 
                 print("System OFF")
 
@@ -365,6 +451,7 @@ def mqtt_callback(topic, msg):
 
             if 25.0 <= new_target <= 45.0:
 
+                changed = (new_target != setpoint)
                 setpoint = new_target
 
                 # Setpoint dari dashboard selalu
@@ -372,6 +459,10 @@ def mqtt_callback(topic, msg):
                 control_mode = "AUTO"
 
                 emergency_locked = False
+                state_dirty = True
+
+                if changed:
+                    save_state()
 
                 print("New target:", setpoint)
 
@@ -388,6 +479,7 @@ def mqtt_callback(topic, msg):
                 )
 
                 control_mode = "MANUAL"
+                state_dirty = True
 
                 print("Manual PWM:", manual_pwm)
 
@@ -405,6 +497,8 @@ def connect_mqtt():
     global mqtt_client
     global mqtt_connected
     global last_mqtt_attempt
+    global last_mqtt_ping
+    global last_publish_time
 
     if mqtt_connected:
         return True
@@ -421,6 +515,9 @@ def connect_mqtt():
 
     try:
 
+        addr_info = socket.getaddrinfo(MQTT_HOST, MQTT_PORT)
+        print("MQTT DNS:", MQTT_HOST, "->", addr_info[0][4][0])
+
         client_id = (
             INCUBATOR_ID + "-" +
             ubinascii.hexlify(
@@ -428,13 +525,31 @@ def connect_mqtt():
             ).decode()
         )
 
-        client = MQTTClient(
-            client_id,
-            MQTT_HOST,
-            port=MQTT_PORT,
-            keepalive=60
-        )
+        if HAS_UMQTT_SIMPLE2:
+            client = MQTTClient(
+                client_id,
+                MQTT_HOST,
+                port=MQTT_PORT,
+                keepalive=MQTT_KEEPALIVE,
+                socket_timeout=MQTT_SOCKET_TIMEOUT
+            )
+        else:
+            # Uji koneksi TCP dengan timeout agar umqtt.simple tidak membeku.
+            probe = socket.socket()
+            probe.settimeout(MQTT_SOCKET_TIMEOUT)
+            try:
+                probe.connect(addr_info[0][4])
+            finally:
+                probe.close()
 
+            client = MQTTClient(
+                client_id,
+                MQTT_HOST,
+                port=MQTT_PORT,
+                keepalive=MQTT_KEEPALIVE
+            )
+
+        client.set_last_will(TOPIC_AVAILABILITY, b"offline", retain=True)
         client.set_callback(mqtt_callback)
 
         client.connect()
@@ -443,16 +558,22 @@ def connect_mqtt():
         client.subscribe(TOPIC_SETPOINT)
         client.subscribe(TOPIC_PWM)
 
+        client.publish(TOPIC_AVAILABILITY, b"online", retain=True)
+
         mqtt_client = client
         mqtt_connected = True
+        last_mqtt_ping = time.ticks_ms()
 
         print("MQTT connected!")
+
+        publish_state()
+        last_publish_time = time.ticks_ms()
 
         return True
 
     except Exception as e:
 
-        print("MQTT connection error:", e)
+        print("MQTT connection error:", type(e), e)
 
         mqtt_client = None
         mqtt_connected = False
@@ -479,6 +600,8 @@ def disconnect_mqtt():
 
 def check_mqtt():
 
+    global last_mqtt_ping
+
     if not wlan.isconnected():
 
         disconnect_mqtt()
@@ -493,11 +616,17 @@ def check_mqtt():
 
     try:
 
-        mqtt_client.check_msg()
+        for _ in range(4):
+            mqtt_client.check_msg()
+
+        now = time.ticks_ms()
+        if time.ticks_diff(now, last_mqtt_ping) >= MQTT_PING_INTERVAL * 1000:
+            mqtt_client.ping()
+            last_mqtt_ping = now
 
     except Exception as e:
 
-        print("MQTT lost:", e)
+        print("MQTT lost:", type(e), e)
 
         disconnect_mqtt()
 
@@ -722,6 +851,9 @@ print("--------------------------------")
 # Pastikan heater mati ketika boot.
 set_heater_pwm(0)
 
+# Muat status tersimpan (default OFF jika tidak ada/rusak).
+load_state()
+
 # Pastikan AP tetap mati.
 ap.active(False)
 
@@ -759,6 +891,13 @@ while True:
 
         check_mqtt()
 
+        if state_dirty:
+
+            state_dirty = False
+            control_heater()
+            publish_state()
+            last_publish_time = now
+
     # ---------------------------------------------
     # SENSOR
     # ---------------------------------------------
@@ -795,5 +934,5 @@ while True:
             "| Warning:", warning
         )
 
-    time.sleep_ms(100)
+    time.sleep_ms(20)
 
