@@ -79,8 +79,25 @@ Contoh telemetry yang wajib ESP32 kirim:
 2. Dari folder ini, jalankan server web:
 
 ```bash
-python -m http.server 5555
+python3 server.py
 ```
+
+Server ini melayani dashboard **dan** API riwayat suhu berbasis SQLite:
+
+| Endpoint | Fungsi |
+|---|---|
+| `GET /` | File statis dashboard |
+| `GET /api/history` | 100 titik riwayat terakhir (JSON) |
+| `POST /api/points` | Simpan satu titik telemetry baru |
+
+Riwayat disimpan di `history.db` (tabel `points`). Setelah mencapai **100 baris**, setiap baris baru otomatis menghapus baris paling lama (*rolling window*), sehingga grafik selalu menampilkan 100 data terakhir.
+
+Grafik pada dashboard menampilkan dua garis:
+
+- **Suhu realtime** — garis biru yang bergerak mengikuti data sensor masuk.
+- **Target suhu** — garis hijau putus-putus mendatar yang tetap (statis) sesuai setpoint.
+
+Dashboard memuat ulang riwayat setiap **2 detik** dari `/api/history`.
 
 3. Buka `http://localhost:5555`.
 4. Dashboard langsung terhubung ke `wss://broker.emqx.io:8084/mqtt`.

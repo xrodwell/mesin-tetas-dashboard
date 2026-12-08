@@ -95,8 +95,8 @@ let targetPanelStale = false;
 // LIVE CHART STATE
 // =====================================================
 
-const CHART_MAX_POINTS = 360;   // ~30 menit data @ 5 detik
-const chartSeries = { temp: [], target: [] };
+const CHART_MAX_POINTS = 100;   // jendela riwayat di SQLite (rolling)
+let chartRows = [];
 let chartRafPending = false;
 
 
@@ -657,26 +657,35 @@ async function command(kind) {
 // RECEIVE ESP32 TELEMETRY
 // =====================================================
 
-function pushChartPoint(temp, target) {
+function savePoint(snapshot) {
 
-    if (Number.isFinite(temp)) {
-        chartSeries.temp.push(temp);
-    } else {
-        chartSeries.temp.push(null);
+    // Kirim titik terbaru ke server agar disimpan ke SQLite.
+    fetch('/api/points', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(snapshot)
+    }).catch(() => {});
+}
+
+
+async function pollHistory() {
+
+    try {
+
+        const res = await fetch('/api/history', { cache: 'no-store' });
+
+        if (!res.ok) return;
+
+        const rows = await res.json();
+
+        if (Array.isArray(rows)) {
+            chartRows = rows;
+            scheduleChartDraw();
+        }
+
+    } catch (error) {
+        // Server riwayat tidak terjangkau; grafik tetap memakai data terakhir.
     }
-
-    if (Number.isFinite(target)) {
-        chartSeries.target.push(target);
-    } else {
-        chartSeries.target.push(null);
-    }
-
-    while (chartSeries.temp.length > CHART_MAX_POINTS) {
-        chartSeries.temp.shift();
-        chartSeries.target.shift();
-    }
-
-    scheduleChartDraw();
 }
 
 
@@ -704,11 +713,9 @@ function chartColors() {
 
     return {
         temp: light ? '#2563eb' : '#3b82f6',
-        target: light ? '#b45309' : '#f59e0b',
+        target: light ? '#059669' : '#22c55e',
         grid: light ? 'rgba(15,23,42,.10)' : 'rgba(255,255,255,.10)',
-        text: light ? '#475569' : '#afb9bf',
-        fillTop: light ? 'rgba(37,99,235,.16)' : 'rgba(59,130,246,.22)',
-        fillBottom: light ? 'rgba(37,99,235,0)' : 'rgba(59,130,246,0)'
+        text: light ? '#475569' : '#afb9bf'
     };
 }
 
@@ -740,8 +747,8 @@ function drawChart() {
     ctx.clearRect(0, 0, cssWidth, cssHeight);
 
     const colors = chartColors();
-    const series = chartSeries.temp;
-    const hasData = series.some(v => Number.isFinite(v));
+    const temps = chartRows.map(r => (Number.isFinite(r.temp) ? r.temp : null));
+    const hasData = temps.some(v => v !== null);
 
     if ($('chartEmpty')) {
         $('chartEmpty').hidden = hasData;
@@ -749,18 +756,26 @@ function drawChart() {
 
     if (!hasData) return;
 
-    // Area plot
-    const pad = { top: 12, right: 10, bottom: 22, left: 40 };
+    const pad = { top: 14, right: 12, bottom: 22, left: 44 };
     const plotW = cssWidth - pad.left - pad.right;
     const plotH = cssHeight - pad.top - pad.bottom;
 
     if (plotW <= 0 || plotH <= 0) return;
 
-    // Skala Y: ambil dari data suhu + target, lalu beri margin
+    // Nilai target terakhir untuk garis mendatar statis.
+    let targetLine = null;
+
+    for (let i = chartRows.length - 1; i >= 0; i--) {
+        if (Number.isFinite(chartRows[i].target)) {
+            targetLine = chartRows[i].target;
+            break;
+        }
+    }
+
     const values = [];
 
-    for (const v of chartSeries.temp) if (Number.isFinite(v)) values.push(v);
-    for (const v of chartSeries.target) if (Number.isFinite(v)) values.push(v);
+    for (const v of temps) if (v !== null) values.push(v);
+    if (targetLine !== null) values.push(targetLine);
 
     let minY = Math.min(...values);
     let maxY = Math.max(...values);
@@ -771,14 +786,16 @@ function drawChart() {
         maxY = mid + 0.5;
     }
 
-    const marginY = (maxY - minY) * 0.15;
+    const marginY = (maxY - minY) * 0.18;
     minY -= marginY;
     maxY += marginY;
 
-    const xAt = i => pad.left + (CHART_MAX_POINTS <= 1 ? 0 : (i / (CHART_MAX_POINTS - 1)) * plotW);
+    const slots = Math.max(CHART_MAX_POINTS, temps.length);
+    const offset = slots - temps.length;
+    const xAt = i => pad.left + (slots <= 1 ? 0 : (i / (slots - 1)) * plotW);
     const yAt = v => pad.top + plotH - ((v - minY) / (maxY - minY)) * plotH;
 
-    // Grid + label Y
+    // Grid + label sumbu Y
     ctx.font = '11px Plex, Segoe UI, sans-serif';
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'right';
@@ -788,76 +805,65 @@ function drawChart() {
     for (let i = 0; i <= steps; i++) {
         const v = minY + ((maxY - minY) * i) / steps;
         const y = yAt(v);
-
         ctx.strokeStyle = colors.grid;
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(pad.left, y);
         ctx.lineTo(pad.left + plotW, y);
         ctx.stroke();
-
         ctx.fillStyle = colors.text;
-        ctx.fillText(`${v.toFixed(1)}°`, pad.left - 8, y);
+        ctx.fillText(v.toFixed(1) + '°', pad.left - 8, y);
     }
 
-    // Offset agar data terbaru menempel ke kanan
-    const offset = CHART_MAX_POINTS - series.length;
+    // Garis target: mendatar, statis, putus-putus.
+    if (targetLine !== null) {
+        const y = yAt(targetLine);
+        ctx.save();
+        ctx.setLineDash([6, 5]);
+        ctx.strokeStyle = colors.target;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(pad.left, y);
+        ctx.lineTo(pad.left + plotW, y);
+        ctx.stroke();
+        ctx.restore();
+        ctx.fillStyle = colors.target;
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText('Target ' + targetLine.toFixed(1) + '°C', pad.left + plotW - 4, y - 3);
+    }
 
-    const drawLine = (arr, color, fill) => {
+    // Garis suhu realtime: bergerak mengikuti data.
+    const pts = [];
 
-        const pts = [];
-
-        for (let i = 0; i < arr.length; i++) {
-            if (Number.isFinite(arr[i])) {
-                pts.push([xAt(offset + i), yAt(arr[i])]);
-            }
+    for (let i = 0; i < temps.length; i++) {
+        if (temps[i] !== null) {
+            pts.push([xAt(offset + i), yAt(temps[i])]);
         }
+    }
 
-        if (pts.length < 2) {
-            if (pts.length === 1) {
-                ctx.fillStyle = color;
-                ctx.beginPath();
-                ctx.arc(pts[0][0], pts[0][1], 2.5, 0, Math.PI * 2);
-                ctx.fill();
-            }
-            return;
-        }
-
-        if (fill) {
-            const gradient = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotH);
-            gradient.addColorStop(0, colors.fillTop);
-            gradient.addColorStop(1, colors.fillBottom);
-
-            ctx.beginPath();
-            ctx.moveTo(pts[0][0], pad.top + plotH);
-            for (const [x, y] of pts) ctx.lineTo(x, y);
-            ctx.lineTo(pts[pts.length - 1][0], pad.top + plotH);
-            ctx.closePath();
-            ctx.fillStyle = gradient;
-            ctx.fill();
-        }
-
+    if (pts.length === 1) {
+        ctx.fillStyle = colors.temp;
+        ctx.beginPath();
+        ctx.arc(pts[0][0], pts[0][1], 2.5, 0, Math.PI * 2);
+        ctx.fill();
+    } else if (pts.length > 1) {
         ctx.beginPath();
         ctx.moveTo(pts[0][0], pts[0][1]);
         for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 2;
+        ctx.strokeStyle = colors.temp;
+        ctx.lineWidth = 2.2;
         ctx.lineJoin = 'round';
         ctx.lineCap = 'round';
         ctx.stroke();
 
-        // Titik terakhir
         const [lx, ly] = pts[pts.length - 1];
         ctx.beginPath();
-        ctx.arc(lx, ly, 3, 0, Math.PI * 2);
-        ctx.fillStyle = color;
+        ctx.arc(lx, ly, 3.2, 0, Math.PI * 2);
+        ctx.fillStyle = colors.temp;
         ctx.fill();
-    };
+    }
 
-    drawLine(chartSeries.target, colors.target, false);
-    drawLine(chartSeries.temp, colors.temp, true);
-
-    // Label X ringan
     ctx.fillStyle = colors.text;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
@@ -932,7 +938,12 @@ function handleState(message) {
 
     liveSession = true;
 
-    pushChartPoint(data.temp, data.target);
+    savePoint({
+        temp: data.temp,
+        target: data.target,
+        humidity: data.humidity,
+        pwm: data.pwm
+    });
 
     render();
 
@@ -1199,6 +1210,8 @@ if (typeof ResizeObserver !== 'undefined') {
     }
 }
 window.addEventListener('resize', scheduleChartDraw);
+pollHistory();
+setInterval(pollHistory, 2000);
 scheduleChartDraw();
 
 if ($('endpoint')) {

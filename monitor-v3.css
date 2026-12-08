@@ -393,7 +393,12 @@ html[data-theme="light"] .mode-input-wrap input:disabled {
   flex: none;
 }
 .legend-dot.is-temp { background: #3b82f6; }
-.legend-dot.is-target { background: #f59e0b; }
+.legend-line.is-target {
+  width: 18px;
+  height: 0;
+  border-top: 2px dashed #22c55e;
+  border-radius: 0;
+}
 .chart-wrap {
   position: relative;
   padding: 12px 12px 6px;
@@ -431,4 +436,4 @@ html[data-theme="light"] .chart-head {
 }
 html[data-theme="light"] .chart-head h2 { background: transparent; }
 html[data-theme="light"] .legend-dot.is-temp { background: #2563eb; }
-html[data-theme="light"] .legend-dot.is-target { background: #b45309; }
+html[data-theme="light"] .legend-line.is-target { border-top-color: #059669; }
