@@ -3,17 +3,17 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#13181b">
   <title>Mesin Tetas — Kontrol Kalibrasi</title>
-  <link rel="stylesheet" href="monitor-v3.css">
+  <link rel="stylesheet" href="monitor-v3.css?v=2">
   <link rel="icon" type="image/svg+xml" href="logo.svg">
   <script defer src="mqtt-5.10.1.min.js"></script>
   <script defer src="prediction-calibration.js"></script>
-  <script defer src="monitor.js?v=4"></script>
+  <script defer src="monitor.js?v=5"></script>
 </head>
 <body>
-<header class="mast"><div class="wrap bar"><img class="mark" src="logo.svg" alt="" width="42" height="42"><div><h1>Mesin Tetas</h1><p>Pemantauan suhu, kelembapan, dan PWM ESP32</p></div></div></header>
+<header class="mast"><div class="wrap bar"><img class="mark" src="logo.svg" alt="" width="42" height="42"><div><h1>Mesin Tetas</h1><p>Pemantauan suhu, kelembapan, dan PWM ESP32</p></div><button type="button" class="theme-toggle" id="themeToggle" aria-pressed="false" title="Ubah tema"><span class="theme-toggle-icon" id="themeIcon" aria-hidden="true">☀</span><span id="themeLabel">Terang</span></button></div></header>
 <main class="wrap">
   <div class="connection" role="status"><div><span>Broker MQTT</span><strong id="broker" data-tone="wait">Menghubungkan</strong></div><div><span>Data alat</span><strong id="device" data-tone="wait">Belum ada data</strong></div></div>
   <div class="console">

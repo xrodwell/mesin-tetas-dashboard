@@ -807,8 +807,52 @@ function connect() {
 
 
 // =====================================================
+// THEME TOGGLE
+// =====================================================
+
+function setTheme(theme) {
+
+    const nextTheme = theme === 'light' ? 'light' : 'dark';
+    const root = document.documentElement;
+    const toggle = $('themeToggle');
+    const label = $('themeLabel');
+    const icon = $('themeIcon');
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+
+    root.dataset.theme = nextTheme;
+    root.style.colorScheme = nextTheme;
+    localStorage.setItem('incubator-theme', nextTheme);
+
+    if (themeMeta) {
+        themeMeta.setAttribute('content', nextTheme === 'light' ? '#eaf0f3' : '#13181b');
+    }
+    if (toggle) {
+        toggle.setAttribute('aria-pressed', String(nextTheme === 'light'));
+        toggle.title = nextTheme === 'dark' ? 'Aktifkan mode terang' : 'Aktifkan mode gelap';
+    }
+    if (label) label.textContent = nextTheme === 'dark' ? 'Terang' : 'Gelap';
+    if (icon) icon.textContent = nextTheme === 'dark' ? '☀' : '☾';
+}
+
+function initTheme() {
+
+    const saved = localStorage.getItem('incubator-theme');
+    setTheme(saved === 'light' ? 'light' : 'dark');
+
+    if ($('themeToggle')) {
+        $('themeToggle').addEventListener('click', () => {
+            const current = document.documentElement.dataset.theme || 'dark';
+            setTheme(current === 'dark' ? 'light' : 'dark');
+        });
+    }
+}
+
+
+// =====================================================
 // INITIALIZATION
 // =====================================================
+
+initTheme();
 
 if ($('endpoint')) {
 
