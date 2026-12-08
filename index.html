@@ -10,7 +10,7 @@
   <link rel="icon" type="image/svg+xml" href="logo.svg">
   <script defer src="mqtt-5.10.1.min.js"></script>
   <script defer src="prediction-calibration.js"></script>
-  <script defer src="monitor.js?v=8"></script>
+  <script defer src="monitor.js?v=9"></script>
 </head>
 <body>
 <header class="mast"><div class="wrap bar"><img class="mark" src="logo.svg" alt="" width="42" height="42"><div><h1>Mesin Tetas</h1><p>Pemantauan suhu, kelembapan, dan PWM ESP32</p></div><button type="button" class="theme-toggle" id="themeToggle" aria-pressed="false" title="Ubah tema"><span class="theme-toggle-icon" id="themeIcon" aria-hidden="true">☀</span><span id="themeLabel">Terang</span></button></div></header>
@@ -33,6 +33,19 @@
       </form>
     </section>
   </div>
+  <section id="chartSection" class="chart-section" aria-labelledby="chartTitle">
+    <div class="chart-head">
+      <h2 id="chartTitle">Riwayat Suhu</h2>
+      <div class="chart-legend" aria-hidden="true">
+        <span class="legend-item"><i class="legend-dot is-temp"></i>Suhu aktual</span>
+        <span class="legend-item"><i class="legend-dot is-target"></i>Target</span>
+      </div>
+    </div>
+    <div class="chart-wrap">
+      <canvas id="liveChart" role="img" aria-label="Grafik riwayat suhu aktual dan target"></canvas>
+      <p class="chart-empty" id="chartEmpty">Menunggu data sensor untuk menggambar grafik.</p>
+    </div>
+  </section>
   <section id="targetPanel" class="target-panel" aria-labelledby="targetPanelTitle" hidden>
     <div class="target-panel-head">
       <div>

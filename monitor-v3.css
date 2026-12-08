@@ -346,3 +346,89 @@ html[data-theme="light"] .mode-input-wrap input:disabled {
   background: #e2e8f0;
   color: #64748b;
 }
+
+/* ==========================================================
+   RIWAYAT SUHU CHART (canvas, tanpa library)
+   ========================================================== */
+.chart-section {
+  margin-block: 16px;
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  background: var(--panel);
+  overflow: hidden;
+}
+.chart-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.chart-head h2 {
+  padding: 0;
+  border-bottom: 0;
+  font-size: 1.05rem;
+  font-weight: 650;
+  letter-spacing: -.015em;
+}
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  font-size: .82rem;
+  color: var(--muted);
+}
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.legend-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: none;
+}
+.legend-dot.is-temp { background: #3b82f6; }
+.legend-dot.is-target { background: #f59e0b; }
+.chart-wrap {
+  position: relative;
+  padding: 12px 12px 6px;
+}
+#liveChart {
+  display: block;
+  width: 100%;
+  height: 240px;
+}
+.chart-empty {
+  position: absolute;
+  inset: 12px 12px 6px;
+  display: grid;
+  place-items: center;
+  margin: 0;
+  padding-inline: 16px;
+  text-align: center;
+  font-size: .88rem;
+  color: var(--muted);
+  pointer-events: none;
+}
+.chart-empty[hidden] { display: none; }
+@media (min-width: 800px) {
+  .chart-head { padding-inline: 20px; }
+  .chart-wrap { padding-inline: 20px; }
+  #liveChart { height: 280px; }
+}
+html[data-theme="light"] .chart-section {
+  border-color: #cbd5e1;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .04), 0 6px 16px rgba(15, 23, 42, .04);
+}
+html[data-theme="light"] .chart-head {
+  background: #f8fafc;
+  border-bottom-color: #e2e8f0;
+}
+html[data-theme="light"] .chart-head h2 { background: transparent; }
+html[data-theme="light"] .legend-dot.is-temp { background: #2563eb; }
+html[data-theme="light"] .legend-dot.is-target { background: #b45309; }

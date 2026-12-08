@@ -91,6 +91,14 @@ let reconnectTimer = null;
 let targetPanelOpen = false;
 let targetPanelStale = false;
 
+// =====================================================
+// LIVE CHART STATE
+// =====================================================
+
+const CHART_MAX_POINTS = 360;   // ~30 menit data @ 5 detik
+const chartSeries = { temp: [], target: [] };
+let chartRafPending = false;
+
 
 // =====================================================
 // PWM PREDICTION
@@ -649,6 +657,216 @@ async function command(kind) {
 // RECEIVE ESP32 TELEMETRY
 // =====================================================
 
+function pushChartPoint(temp, target) {
+
+    if (Number.isFinite(temp)) {
+        chartSeries.temp.push(temp);
+    } else {
+        chartSeries.temp.push(null);
+    }
+
+    if (Number.isFinite(target)) {
+        chartSeries.target.push(target);
+    } else {
+        chartSeries.target.push(null);
+    }
+
+    while (chartSeries.temp.length > CHART_MAX_POINTS) {
+        chartSeries.temp.shift();
+        chartSeries.target.shift();
+    }
+
+    scheduleChartDraw();
+}
+
+
+function scheduleChartDraw() {
+
+    if (chartRafPending) return;
+
+    chartRafPending = true;
+
+    if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+            chartRafPending = false;
+            drawChart();
+        });
+    } else {
+        chartRafPending = false;
+        drawChart();
+    }
+}
+
+
+function chartColors() {
+
+    const light = document.documentElement.dataset.theme === 'light';
+
+    return {
+        temp: light ? '#2563eb' : '#3b82f6',
+        target: light ? '#b45309' : '#f59e0b',
+        grid: light ? 'rgba(15,23,42,.10)' : 'rgba(255,255,255,.10)',
+        text: light ? '#475569' : '#afb9bf',
+        fillTop: light ? 'rgba(37,99,235,.16)' : 'rgba(59,130,246,.22)',
+        fillBottom: light ? 'rgba(37,99,235,0)' : 'rgba(59,130,246,0)'
+    };
+}
+
+
+function drawChart() {
+
+    const canvas = $('liveChart');
+
+    if (!canvas) return;
+
+    const wrap = canvas.parentElement;
+    const cssWidth = wrap ? wrap.clientWidth - (parseFloat(getComputedStyle(wrap).paddingLeft) + parseFloat(getComputedStyle(wrap).paddingRight)) : canvas.clientWidth;
+    const cssHeight = canvas.clientHeight || 240;
+
+    if (!cssWidth || !cssHeight) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    if (canvas.width !== Math.round(cssWidth * dpr) || canvas.height !== Math.round(cssHeight * dpr)) {
+        canvas.width = Math.round(cssWidth * dpr);
+        canvas.height = Math.round(cssHeight * dpr);
+    }
+
+    const ctx = canvas.getContext('2d');
+
+    if (!ctx) return;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssWidth, cssHeight);
+
+    const colors = chartColors();
+    const series = chartSeries.temp;
+    const hasData = series.some(v => Number.isFinite(v));
+
+    if ($('chartEmpty')) {
+        $('chartEmpty').hidden = hasData;
+    }
+
+    if (!hasData) return;
+
+    // Area plot
+    const pad = { top: 12, right: 10, bottom: 22, left: 40 };
+    const plotW = cssWidth - pad.left - pad.right;
+    const plotH = cssHeight - pad.top - pad.bottom;
+
+    if (plotW <= 0 || plotH <= 0) return;
+
+    // Skala Y: ambil dari data suhu + target, lalu beri margin
+    const values = [];
+
+    for (const v of chartSeries.temp) if (Number.isFinite(v)) values.push(v);
+    for (const v of chartSeries.target) if (Number.isFinite(v)) values.push(v);
+
+    let minY = Math.min(...values);
+    let maxY = Math.max(...values);
+
+    if (maxY - minY < 1) {
+        const mid = (maxY + minY) / 2;
+        minY = mid - 0.5;
+        maxY = mid + 0.5;
+    }
+
+    const marginY = (maxY - minY) * 0.15;
+    minY -= marginY;
+    maxY += marginY;
+
+    const xAt = i => pad.left + (CHART_MAX_POINTS <= 1 ? 0 : (i / (CHART_MAX_POINTS - 1)) * plotW);
+    const yAt = v => pad.top + plotH - ((v - minY) / (maxY - minY)) * plotH;
+
+    // Grid + label Y
+    ctx.font = '11px Plex, Segoe UI, sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'right';
+
+    const steps = 4;
+
+    for (let i = 0; i <= steps; i++) {
+        const v = minY + ((maxY - minY) * i) / steps;
+        const y = yAt(v);
+
+        ctx.strokeStyle = colors.grid;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(pad.left, y);
+        ctx.lineTo(pad.left + plotW, y);
+        ctx.stroke();
+
+        ctx.fillStyle = colors.text;
+        ctx.fillText(`${v.toFixed(1)}°`, pad.left - 8, y);
+    }
+
+    // Offset agar data terbaru menempel ke kanan
+    const offset = CHART_MAX_POINTS - series.length;
+
+    const drawLine = (arr, color, fill) => {
+
+        const pts = [];
+
+        for (let i = 0; i < arr.length; i++) {
+            if (Number.isFinite(arr[i])) {
+                pts.push([xAt(offset + i), yAt(arr[i])]);
+            }
+        }
+
+        if (pts.length < 2) {
+            if (pts.length === 1) {
+                ctx.fillStyle = color;
+                ctx.beginPath();
+                ctx.arc(pts[0][0], pts[0][1], 2.5, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            return;
+        }
+
+        if (fill) {
+            const gradient = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotH);
+            gradient.addColorStop(0, colors.fillTop);
+            gradient.addColorStop(1, colors.fillBottom);
+
+            ctx.beginPath();
+            ctx.moveTo(pts[0][0], pad.top + plotH);
+            for (const [x, y] of pts) ctx.lineTo(x, y);
+            ctx.lineTo(pts[pts.length - 1][0], pad.top + plotH);
+            ctx.closePath();
+            ctx.fillStyle = gradient;
+            ctx.fill();
+        }
+
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.stroke();
+
+        // Titik terakhir
+        const [lx, ly] = pts[pts.length - 1];
+        ctx.beginPath();
+        ctx.arc(lx, ly, 3, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+    };
+
+    drawLine(chartSeries.target, colors.target, false);
+    drawLine(chartSeries.temp, colors.temp, true);
+
+    // Label X ringan
+    ctx.fillStyle = colors.text;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText('lebih lama', pad.left, cssHeight - pad.bottom + 6);
+    ctx.textAlign = 'right';
+    ctx.fillText('sekarang', pad.left + plotW, cssHeight - pad.bottom + 6);
+}
+
+
 function handleState(message) {
 
     const temp = message?.temp_c;
@@ -713,6 +931,8 @@ function handleState(message) {
     last = Date.now();
 
     liveSession = true;
+
+    pushChartPoint(data.temp, data.target);
 
     render();
 
@@ -943,6 +1163,7 @@ function setTheme(theme) {
     if (themeMeta) {
         themeMeta.setAttribute('content', nextTheme === 'light' ? '#eaf0f3' : '#13181b');
     }
+    scheduleChartDraw();
     if (toggle) {
         toggle.setAttribute('aria-pressed', String(nextTheme === 'light'));
         toggle.title = nextTheme === 'dark' ? 'Aktifkan mode terang' : 'Aktifkan mode gelap';
@@ -970,6 +1191,15 @@ function initTheme() {
 // =====================================================
 
 initTheme();
+
+if (typeof ResizeObserver !== 'undefined') {
+    const chartWrap = document.querySelector('.chart-wrap');
+    if (chartWrap) {
+        new ResizeObserver(() => scheduleChartDraw()).observe(chartWrap);
+    }
+}
+window.addEventListener('resize', scheduleChartDraw);
+scheduleChartDraw();
 
 if ($('endpoint')) {
 
