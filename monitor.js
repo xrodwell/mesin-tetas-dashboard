@@ -88,6 +88,9 @@ let busy = false;
 
 let reconnectTimer = null;
 
+let targetPanelOpen = false;
+let targetPanelStale = false;
+
 
 // =====================================================
 // PWM PREDICTION
@@ -346,6 +349,50 @@ function render() {
     }
 
     renderPrediction();
+    renderTargetPanel();
+}
+
+function openTargetPanel() {
+
+    const temp = draftTemp();
+    const pwm = recommendedPwm(temp);
+
+    if ($('customPwm')) {
+        $('customPwm').value = String(pwm !== null ? pwm : PWM_MIN);
+    }
+
+    targetPanelOpen = true;
+    targetPanelStale = false;
+    renderTargetPanel();
+
+    if ($('customPwm') && !$('customPwm').disabled) {
+        $('customPwm').focus();
+    }
+}
+
+function markTargetPanelStale() {
+
+    if (!targetPanelOpen || targetPanelStale) return;
+    targetPanelStale = true;
+    renderTargetPanel();
+}
+
+function renderTargetPanel() {
+
+    const panel = $('targetPanel');
+    if (!panel) return;
+
+    panel.hidden = !targetPanelOpen;
+    panel.classList.toggle('is-stale', targetPanelStale);
+
+    const locked = targetPanelStale || !usable() || data.power || busy;
+
+    if ($('customPwm')) {
+        $('customPwm').disabled = locked;
+    }
+    if ($('sendCustom')) {
+        $('sendCustom').disabled = locked;
+    }
 }
 
 
@@ -442,6 +489,36 @@ async function sendSetpoint(c, temp) {
 }
 
 
+async function sendPwm(c, pwm) {
+
+    if (
+        !Number.isInteger(pwm) ||
+        pwm < 0 ||
+        pwm > PWM_MAX
+    ) {
+
+        throw new Error(
+            `PWM harus bilangan bulat antara 0–${PWM_MAX}.`
+        );
+    }
+
+    if (pwm > 0 && pwm < MIN_EFFECTIVE_PWM) {
+
+        throw new Error(
+            `PWM aktif minimal ${MIN_EFFECTIVE_PWM} (atau 0 untuk mati).`
+        );
+    }
+
+    await publish(
+        c,
+        'pwm',
+        String(pwm)
+    );
+
+    return pwm;
+}
+
+
 // =====================================================
 // COMMAND
 // =====================================================
@@ -453,6 +530,8 @@ async function command(kind) {
     const canEmergencyOff = connected && Boolean(client?.connected);
 
     if (kind === 'setpoint' && (!usable() || data.power)) return;
+
+    if (kind === 'custom' && (targetPanelStale || !usable() || data.power)) return;
 
     if (kind === 'toggle' && !usable() && !canEmergencyOff) return;
 
@@ -466,7 +545,45 @@ async function command(kind) {
 
     try {
 
-        if (kind === 'setpoint') {
+        if (kind === 'custom') {
+
+            const rawPwm = $('customPwm')?.value ?? '';
+            const pwmValue = rawPwm.trim() === '' ? NaN : Number(rawPwm);
+
+            if (
+                !Number.isInteger(pwmValue) ||
+                pwmValue < 0 ||
+                pwmValue > PWM_MAX
+            ) {
+                throw new Error(
+                    `PWM harus bilangan bulat antara 0–${PWM_MAX}.`
+                );
+            }
+
+            if (pwmValue > 0 && pwmValue < MIN_EFFECTIVE_PWM) {
+                throw new Error(
+                    `PWM aktif minimal ${MIN_EFFECTIVE_PWM} (atau 0 untuk mati).`
+                );
+            }
+
+            if (pwmValue === 0) {
+                await sendPwm(c, 0);
+                await publish(c, 'power', 'off');
+                notice('PWM 0 dikirim dan alat dimatikan.');
+            } else {
+                // Kirim power ON lebih dulu karena TOPIC_POWER di ESP32
+                // mengatur control_mode = "AUTO", lalu TOPIC_PWM
+                // langsung mengubahnya ke "MANUAL" dengan nilai PWM ini.
+                await publish(c, 'power', 'on');
+                const pwm = await sendPwm(c, pwmValue);
+                notice(
+                    `PWM manual ${pwm}/${PWM_MAX} dikirim dan alat dinyalakan (mode MANUAL).`
+                );
+            }
+
+        }
+
+        else if (kind === 'setpoint') {
 
             const temp = draftTemp();
 
@@ -864,7 +981,10 @@ if ($('slider')) {
 
     $('slider').addEventListener(
         'input',
-        render
+        () => {
+            markTargetPanelStale();
+            render();
+        }
     );
 }
 
@@ -884,7 +1004,20 @@ if ($('controls')) {
 
             event.preventDefault();
 
-            command('setpoint');
+            if (!usable() || data.power || busy) return;
+
+            openTargetPanel();
+        }
+    );
+}
+
+if ($('customTargetForm')) {
+
+    $('customTargetForm').addEventListener(
+        'submit',
+        event => {
+            event.preventDefault();
+            command('custom');
         }
     );
 }

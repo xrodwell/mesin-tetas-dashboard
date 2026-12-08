@@ -6,11 +6,11 @@
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#13181b">
   <title>Mesin Tetas — Kontrol Kalibrasi</title>
-  <link rel="stylesheet" href="monitor-v3.css?v=2">
+  <link rel="stylesheet" href="monitor-v3.css?v=4">
   <link rel="icon" type="image/svg+xml" href="logo.svg">
   <script defer src="mqtt-5.10.1.min.js"></script>
   <script defer src="prediction-calibration.js"></script>
-  <script defer src="monitor.js?v=5"></script>
+  <script defer src="monitor.js?v=8"></script>
 </head>
 <body>
 <header class="mast"><div class="wrap bar"><img class="mark" src="logo.svg" alt="" width="42" height="42"><div><h1>Mesin Tetas</h1><p>Pemantauan suhu, kelembapan, dan PWM ESP32</p></div><button type="button" class="theme-toggle" id="themeToggle" aria-pressed="false" title="Ubah tema"><span class="theme-toggle-icon" id="themeIcon" aria-hidden="true">☀</span><span id="themeLabel">Terang</span></button></div></header>
@@ -27,13 +27,36 @@
         <div class="adjust"><div><label for="slider">Target suhu</label><output id="draft" for="slider">37,5 °C</output></div>
           <div class="range"><input id="slider" type="range" min="31.9" max="38.3" step="0.1" value="37.5" disabled><div class="limits" aria-hidden="true"><span>31,9 °C</span><span>38,3 °C</span></div></div>
           <dl class="prediction"><div><dt>PWM prediksi dari data uji</dt><dd id="predictedPwm">--</dd></div><div><dt>Kondisi perangkat</dt><dd id="pwmState">--</dd></div></dl>
-          <button id="apply" type="submit" disabled>Terapkan target &amp; PWM</button>
+          <button id="apply" type="submit" disabled>Tetapkan PWM</button>
         </div>
         <p id="notice" role="alert" aria-live="assertive" hidden></p>
       </form>
     </section>
   </div>
-  <details><summary>Data prediksi dan MQTT</summary><div class="details"><p>Prediksi memakai median PWM data uji pada suhu 31,9–38,3 °C dan interpolasi untuk suhu per 0,1 °C. Ini adalah tabel kalibrasi perangkat ini, bukan jaminan suhu akan sama pada kondisi ruangan atau perangkat berbeda.</p><dl><div><dt>Alamat broker browser</dt><dd><code id="endpoint">--</code></dd></div><div><dt>State ESP32 → web</dt><dd><code>incubator/advan-penetas-01/sensor/state</code></dd></div><div><dt>Target web → ESP32</dt><dd><code>incubator/advan-penetas-01/control/setpoint</code></dd></div><div><dt>PWM web → ESP32</dt><dd><code>incubator/advan-penetas-01/control/pwm</code></dd></div><div><dt>Daya web → ESP32</dt><dd><code>incubator/advan-penetas-01/control/power</code></dd></div></dl></div></details>
+  <section id="targetPanel" class="target-panel" aria-labelledby="targetPanelTitle" hidden>
+    <div class="target-panel-head">
+      <div>
+        <h2 id="targetPanelTitle">Tetapkan PWM (MANUAL)</h2>
+        <p class="subtle" id="targetPanelHint">Atur nilai PWM langsung untuk dikirim ke ESP32 melalui MQTT.</p>
+      </div>
+    </div>
+    <form id="customTargetForm" class="target-panel-body">
+      <div class="mode-card is-active" id="pwmCard">
+        <div class="mode-card-head">
+          <label for="customPwm">Nilai PWM (MANUAL)</label>
+          <span class="mode-badge">0 atau 130–1023</span>
+        </div>
+        <div class="mode-input-wrap">
+          <input id="customPwm" type="number" min="0" max="1023" step="1" value="170" inputmode="numeric">
+          <span class="mode-unit">/ 1023</span>
+        </div>
+        <p class="subtle">Masukkan 0 untuk mematikan heater, atau 130–1023 untuk menyalakan heater pada mode MANUAL.</p>
+      </div>
+      <div class="target-panel-actions">
+        <button id="sendCustom" type="submit">Kirim PWM ke ESP32</button>
+      </div>
+    </form>
+  </section>
 </main>
 </body>
 </html>
